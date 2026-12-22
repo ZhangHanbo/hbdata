@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hbdata"
+version = "0.2.0"
+description = "Local, versioned project data management and SDK"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+hbdata = "hbdata.cli:main"
+hbdata-monitor = "hbdata.monitor:main"
+
+[project.optional-dependencies]
+server = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "pydantic>=2.10,<3"]
+
+[dependency-groups]
+dev = ["pytest>=9", "httpx2", "ruff>=0.10", "hatchling>=1.27"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hbdata"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"web/monitor-dist" = "hbdata/static"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/scripts", "/web/tests", "/web/README.md", "uv.lock", "/web/dist", "/web/monitor-dist", "/web/src", "/web/package*.json", "/web/*.ts", "/web/*.html", "/web/*.json", "/web/public", "/docs", "/tests", "/examples", "/benchmarks", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 104

@@ -1,0 +1,269 @@
+import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
+import {
+  ArrowRight, Check, ChevronRight, CircleHelp, Database,
+  FolderKanban, HardDrive, LogOut, Radio, RefreshCw, ScanLine, TriangleAlert,
+} from 'lucide-react'
+import { ApiError, describe, request } from './api'
+import { Brand, Empty, ErrorNotice } from './components'
+import { number, size, when } from './format'
+import { duration, filterBy, isDirect, type Filter, type Snapshot, type Watched } from './monitorModel'
+import { ProjectInspector, Scope } from './MonitorDetails'
+import { MonitorList, type Tab } from './MonitorList'
+import './monitor.css'
+
+type LoginProps={connect:(token:string)=>void, message:string, loading:boolean, monitor?:boolean}
+
+function Progress({ data }: { data:Snapshot }) {
+  const { done, total, label } = data.progress
+  return <div className="obs-progress" role="status">
+    <div><ScanLine size={16}/><strong>扫描中</strong><span>{label || '正在发现工程与关联目录'}</span>
+      {total>0 && <b>{number(done)} / {number(total)}</b>}</div>
+    {total>0 ? <progress max={total} value={done}/> : <progress/>}
+  </div>
+}
+
+const palette=['#76e8be','#8bc4ff','#b8a1fe','#ffd188','#598582']
+function Distribution({ data, select }:{data:Snapshot,select:(p:Watched)=>void}) {
+  const measured=data.projects.filter(p=>p.used_bytes!=null && p.used_bytes>0)
+    .sort((a,b)=>b.used_bytes!-a.used_bytes!)
+  const total=measured.reduce((sum,p)=>sum+p.used_bytes!,0)
+  const known = data.projects.some(p=>p.used_bytes!=null)
+  const parts:{p?:Watched,label:string,bytes:number}[] = measured.slice(0,4)
+    .map(p=>({p,label:p.name,bytes:p.used_bytes!}))
+  if (measured.length>4) parts.push({label:'其他项目',bytes:measured.slice(4).reduce((sum,p)=>sum+p.used_bytes!,0)})
+  return <section className="card obs-distribution">
+    <div className="obs-side">
+      <h2><HardDrive size={17}/>项目占用</h2>
+      <span>{number(data.projects.length)} 个项目 · {number(data.projects.filter(isDirect).length)} 个直属 ~/projects</span>
+    </div>
+    <div className="obs-usage">
+      <strong>{known ? size(total).split(' ')[0] : '待核实'} <small>{known && size(total).split(' ')[1]}</small></strong>
+      <span>{data.projects.some(p=>!p.complete)?'部分目录待核实 · ':''}共享与待归属目录另计</span>
+    </div>
+    <div className="obs-segments" aria-hidden="true">{parts.map((entry,i)=>
+      <i key={entry.p?.id || '_others'} style={{flex:entry.bytes, background:palette[i]}}/>)}</div>
+    <div className="obs-keys">
+      {parts.map(({p,label,bytes},i)=>{
+        const content=<><span><i style={{background:palette[i]}}/>{label}</span><b>{size(bytes)}</b></>
+        return p ?
+          <button title={p.name+' · '+p.path} key={p.id} onClick={()=>select(p)}>{content}</button> :
+          <div key={label}>{content}</div>
+      })}
+    </div>
+  </section>
+}
+
+function Alerts({ data, filter }: { data:Snapshot; filter:(f:Filter)=>void }) {
+  const counts = data.projects.reduce((counts, p) => {
+    counts[p.level]++
+    return counts
+  }, { normal:0, warning:0, over:0, unknown:0 })
+  const n=counts.warning+counts.over
+  let used=0
+  return <section className="card obs-alerts">
+    <div className="obs-side"><h2><TriangleAlert size={17}/>预算预警</h2>
+      <button className="link" onClick={()=>filter('alert')}>查看预警<ArrowRight size={14}/></button>
+    </div>
+    <div className="obs-alert-body">
+      <button className="obs-ring" onClick={()=>filter('alert')} aria-label={'筛选预警项目，共 '+n+' 个'}>
+        <svg viewBox="0 0 126 126" aria-hidden="true">
+          <circle cx="63" cy="63" r="54" stroke="#e3ebec" strokeWidth="12" fill="none"/>
+          {(['over','warning','normal','unknown'] as const).map(level=>{
+            const part=counts[level]/(data.projects.length || 1)*100
+            const prev=used
+            used+=part
+            return part>0 && <circle key={level} cx="63" cy="63" r="54" stroke={'var(--obs-'+level+')'}
+              strokeWidth="12" pathLength={100} strokeDasharray={part+' '+(100-part)} strokeDashoffset={-prev}
+              fill="none" transform="rotate(-90 63 63)"/>
+          })}
+        </svg>
+        <span><strong>{n}</strong>预警项目</span>
+      </button>
+      <div className="obs-counts">
+        {([['over','达到预算','≥100%'],['warning','接近预算','≥80%'],['normal','正常',''],['unknown','待核实','']] as const)
+          .map(([level,name,hint])=><button key={level} onClick={()=>filter(level)}>
+            <i style={{background:'var(--obs-'+level+')'}}/>{name}<small>{hint}</small><b>{counts[level]}</b><ChevronRight size={13}/>
+          </button>)}
+      </div>
+    </div>
+  </section>
+}
+
+function Dashboard({ data, error, refresh, pending, scan, assign, disconnect, busy }: {
+  data:Snapshot; error:string; refresh:()=>void; pending:boolean; scan:()=>void; busy:boolean;
+  assign:(id:string,bytes:number|null)=>Promise<void>; disconnect:()=>void
+}) {
+  const [tab,changeTab]=useState<Tab>('projects')
+  const [filter,changeFilter]=useState<Filter>('all')
+  const [reset,resetList]=useState(0)
+  const [showScope,setScope]=useState(false)
+  const [id,select]=useState<string>()
+  const [notice,setNotice]=useState('')
+  const list=useRef<HTMLDivElement>(null)
+  useEffect(()=>{
+    if(!notice) return
+    const timer=setTimeout(()=>setNotice(''),3500)
+    return ()=>clearTimeout(timer)
+  },[notice])
+  const selected=data.projects.find(p=>p.id===id)
+  const filterTo=(f:Filter, panel:Tab='projects')=>{
+    changeTab(panel)
+    changeFilter(f)
+    resetList(n=>n+1)
+    if(window.innerWidth<850) list.current?.scrollIntoView({block:'start'})
+  }
+  const alerts=data.projects.filter(p=>filterBy(p,'unknown')).length
+  const multiple=data.sample_count>1
+  const known=(kind:'shared'|'unassigned',bytes:number)=>{
+    const entries=data.other.filter(r=>r.kind===kind)
+    return entries.some(r=>!r.complete) ?
+      entries.some(r=>r.bytes!=null)?'已知 '+size(bytes):'待核实' : size(bytes)
+  }
+  return <div className="obs">
+    <div className="obs-top">
+      <div className="obs-limit obs-side">
+        <div className="row"><Brand/><span className="obs-separator"/><span title="预算仅预警，不限制写入" className="obs-title">只读监控</span></div>
+        <div className="row">
+          <span className={'presence'+(error?' offline':'')}>{error?'连接待核对':'本机服务已连接'}</span>
+          <span className="obs-separator"/>
+          <button className="obs-text-button" onClick={()=>setScope(true)}><CircleHelp size={16}/>监控范围</button>
+          <button className="icon ghost" aria-label="断开连接" title="断开连接" onClick={disconnect}><LogOut size={17}/></button>
+        </div>
+      </div>
+    </div>
+    <main className="obs-limit obs-content">
+      <header>
+        <div><h1>项目空间监控</h1>
+          <p>{data.last_scan ? '最近扫描 '+when(data.last_scan) : '正在建立首次用量基线'}
+            <span className="obs-mid">·</span>{data.watching?'监听目录变化':'按周期复核'}<span className="obs-period"> · 每 {duration(data.interval_seconds)} 复核</span>
+          </p>
+        </div>
+        <div className="row">
+          <button className="light" aria-label="刷新" disabled={pending || busy} title="刷新当前读数" onClick={refresh}>
+            <RefreshCw className={pending?'spin':''} size={15}/><span>刷新</span>
+          </button>
+          <button className="primary" onClick={scan} disabled={data.scanning || busy}>
+            <ScanLine size={16}/>{data.scanning || busy ? '扫描中…':'重新扫描'}
+          </button>
+        </div>
+      </header>
+      {error && <ErrorNotice message={'页面保留上次读数。'+error}/>}
+      {data.last_error && <ErrorNotice message={'上次扫描异常。'+data.last_error}/>}
+      {notice && <div role="status" className="toast"><Check size={16}/>{notice}</div>}
+      {data.scanning && <Progress data={data}/>}
+      {!data.last_scan && data.projects.length===0 ? <section className="card">
+        <Empty title={data.scanning?'正在核对磁盘占用':'暂无扫描结果'}>读取文件和目录元数据，完成后自动展示首批结果。</Empty>
+      </section> : <>
+        <div className="obs-summary">
+          <Distribution data={data} select={p=>select(p.id)}/>
+          <Alerts data={data} filter={filterTo}/>
+        </div>
+        <section className="card obs-bar" aria-label="其他空间与扫描状态">
+          <button onClick={()=>filterTo('all','shared')}><Database size={17}/><span>共享目录</span><strong>{known('shared',data.shared_bytes)}</strong><ChevronRight size={14}/></button>
+          <button onClick={()=>filterTo('all','unassigned')}><FolderKanban size={17}/><span>待归属</span><strong>{known('unassigned',data.unassigned_bytes)}</strong><ChevronRight size={14}/></button>
+          <button onClick={()=>setScope(true)}><HardDrive size={17}/><span>磁盘空闲</span><strong className={data.disk.free_bytes<=data.disk.floor_bytes?'obs-warn':''}>{size(data.disk.free_bytes)}</strong><ChevronRight size={14}/></button>
+          <button onClick={()=>setScope(true)}><Radio size={17}/><span>扫描记录</span><strong>{number(data.sample_count)} 次</strong><ChevronRight size={14}/></button>
+        </section>
+        {(alerts>0 || data.warnings.length>0 || data.disk.free_bytes<=data.disk.floor_bytes) && <div className="obs-summary-note">
+          <TriangleAlert size={15}/><span>{[
+            data.disk.free_bytes<=data.disk.floor_bytes && '磁盘空闲已触及 '+size(data.disk.floor_bytes)+' 保护底线',
+            alerts>0 && alerts+' 个项目用量待核实',
+            data.warnings.length>0 && data.warnings.length+' 条扫描提示',
+          ].filter(Boolean).join(' · ')}</span>
+          <button className="link" onClick={()=>setScope(true)}>查看详情 <ChevronRight size={14}/></button>
+        </div>}
+        <div ref={list}>
+          <MonitorList key={reset} data={data} tab={tab} switchTab={t=>filterTo('all',t)}
+            filter={filter} filterBy={changeFilter} select={p=>select(p.id)}/>
+        </div>
+        <div className="obs-footer">
+          <span>{multiple?'变化按连续完整样本计算，间断处不推算。':'首次扫描仅记录基线，下一次完整采样后可查看用量变化。'}占用按目录分配量统计，APFS 共享块可能重复显示。</span>
+          <span>只读监控 · 预算仅预警</span>
+        </div>
+      </>}
+    </main>
+    {showScope && <Scope data={data} close={()=>setScope(false)} filter={()=>{setScope(false);filterTo('unknown')}}/>}
+    {id && !selected && <div className="toast">本次未发现此项目。<button onClick={()=>select(undefined)}>关闭</button></div>}
+    {selected && <ProjectInspector key={selected.id} project={selected} data={data} close={()=>select(undefined)} select={select}
+      assign={async bytes=>{await assign(selected.id,bytes);setNotice('已更新项目预警预算')}}/>}
+  </div>
+}
+
+export function PassiveMonitor({ initial, Login }: {initial:string; Login: ComponentType<LoginProps>}) {
+  const [data,display]=useState<Snapshot>()
+  const [loading,setLoading]=useState(false)
+  const [error,report]=useState('')
+  const [busy,setBusy]=useState(false)
+  const active=useRef('')
+  const sequence=useRef(0)
+  const fetching=useRef(false)
+
+  const disconnect=useCallback(()=>{
+    sequence.current++
+    active.current=''
+    fetching.current=false
+    display(undefined)
+    setBusy(false);setLoading(false);report('')
+  },[])
+  const refresh=useCallback(async(token=active.current,background=false)=>{
+    if (!token || (background && fetching.current)) return
+    fetching.current=true
+    const tag=++sequence.current
+    if (!background) setLoading(true)
+    try {
+      const next=await request<Snapshot>(token,'monitor')
+      if(tag!==sequence.current) return
+      if(!next.disk || !Array.isArray(next.projects) || !Array.isArray(next.other) || !next.progress) {
+        throw new ApiError(200,'FORMAT','监控响应不完整。')
+      }
+      active.current=token
+      display(next)
+      report('')
+    } catch(e) {
+      if(tag!==sequence.current) return
+      if(e instanceof ApiError && (e.status===401 || e.status===403)) disconnect()
+      report(describe(e))
+    } finally {
+      if(tag===sequence.current) {fetching.current=false;setLoading(false)}
+    }
+  },[disconnect])
+  useEffect(()=>{
+    document.title='项目空间监控 · HBData'
+    if(initial) void refresh(initial)
+    const leave=()=>{active.current='';sequence.current++}
+    const resume=(e:PageTransitionEvent)=>{if(e.persisted) disconnect()}
+    window.addEventListener('pagehide',leave)
+    window.addEventListener('pageshow',resume)
+    return ()=>{
+      window.removeEventListener('pagehide',leave)
+      window.removeEventListener('pageshow',resume)
+    }
+  },[initial,refresh,disconnect])
+
+  const connected=!!data
+  useEffect(()=>{
+    if(!connected)return
+    const check=()=>{if(!document.hidden) void refresh(active.current,true)}
+    const timer=setInterval(check,data?.scanning?1500:15000)
+    document.addEventListener('visibilitychange',check)
+    return ()=>{clearInterval(timer);document.removeEventListener('visibilitychange',check)}
+  },[connected,data?.scanning,refresh])
+
+  async function mutate(op:string,body:object) {
+    const token=active.current
+    if(!token)return
+    setBusy(true)
+    try {
+      await request(token,op,body)
+      if(active.current===token)await refresh(token)
+    } catch(e) {
+      if(active.current!==token) return
+      if(e instanceof ApiError && e.status===401){disconnect();report(describe(e))}
+      else throw e
+    } finally { setBusy(false) }
+  }
+  if(!data) return <Login connect={refresh} message={error} loading={loading} monitor/>
+  return <Dashboard data={data} pending={loading} error={error} busy={busy} disconnect={disconnect}
+    refresh={()=>void refresh()} scan={()=>void mutate('monitor/scan',{}).catch(e=>report(describe(e)))}
+    assign={(project_id,limit_bytes)=>mutate('monitor/budget',{project_id,limit_bytes})}/>
+}

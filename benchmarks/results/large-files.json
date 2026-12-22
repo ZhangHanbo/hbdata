@@ -1,0 +1,64 @@
+{
+  "os": "macOS-26.4-arm64-arm-64bit",
+  "python": "3.12.16",
+  "trial": "bench-4201a5cd2bf94fb99e7364bbf3536b97",
+  "files_per_view": 8,
+  "views": 8,
+  "file_size": 1048576,
+  "manifest_digest": "68f543c36c1a4fc0cbfaa2dcd1aef3ad8ab1a926e94547d2a85172da2b4a9797",
+  "logical_per_view": 8388608,
+  "groups": {
+    "copy": {
+      "free_before": [
+        241060126720,
+        241060102144,
+        241060040704,
+        241059934208,
+        241059971072
+      ],
+      "free_after": [
+        240984190976,
+        240984387584,
+        240984125440,
+        240983818240,
+        240983695360
+      ],
+      "free_delta": 75915264,
+      "ingest_seconds": 0.012084875022992492,
+      "create_views_seconds": 0.07452199934050441,
+      "median_seconds": 0.009003375074826181,
+      "cloned_files": 0,
+      "copied_files": 64,
+      "verified_views": 8,
+      "isolated": true,
+      "restored": true
+    },
+    "clone": {
+      "free_before": [
+        240975134720,
+        240975097856,
+        240975106048,
+        240974921728,
+        240975138816
+      ],
+      "free_after": [
+        240966516736,
+        240966602752,
+        240965021696,
+        240965337088,
+        240965218304
+      ],
+      "free_delta": 9768960,
+      "ingest_seconds": 0.011521083069965243,
+      "create_views_seconds": 0.058506663888692856,
+      "median_seconds": 0.007473937002941966,
+      "cloned_files": 64,
+      "copied_files": 0,
+      "verified_views": 8,
+      "isolated": true,
+      "restored": true
+    }
+  },
+  "observed_delta_reduction": 0.8713175785043703,
+  "warning": "Shared live volume. Free-space deltas may include unrelated writes and reclamation."
+}

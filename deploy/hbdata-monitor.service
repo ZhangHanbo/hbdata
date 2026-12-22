@@ -1,0 +1,16 @@
+[Unit]
+Description=HBData passive project storage observer
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/hbdata
+ExecStart=%h/projects/hbdata/.venv/bin/python -IB -m hbdata.monitor serve
+UMask=0077
+NoNewPrivileges=true
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

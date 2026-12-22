@@ -1,0 +1,150 @@
+// Offline browser contract test with generated metadata. Never enumerate a user's projects.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir,mkdtemp,readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { chromium } from 'playwright'
+
+const GiB=1024**3
+const at=i=>new Date(Date.now()-(40-i)*3600000).toISOString()
+function supplied(){
+  const projects=Array.from({length:61},(_,i)=>{
+    const name=['research-fixture','robot-demo','daily-demo','simulation-sandbox','offline-example','tiny-cache'][i] ||
+        ('A-Long-Name-Developer-Research-Repository-Alpha-Unit-'+i)
+    const bytes=i===4?null:(i===0?125:i===1?72:i===2?22:i===3?10:7/i)*GiB
+    const path=i===0?'/Users/sample/projects/'+name:'/Users/sample/research/sub/'+name
+    const history=Array.from({length:40},(_,j)=>({
+      at:at(j),bytes:i===4||j===10?null:bytes*(.85+.07*(j/40)+Math.cos(j*.8)*.03)
+    }))
+    return {
+      id:'project-'+i,name,path,parent_id:i===0?null:'project-0',kind:i===3?'worktree':'repo',
+      basis:'工程含源码仓库标记',used_bytes:bytes,code_bytes:bytes,external_bytes:i===0?75*GiB:0,
+      baseline_bytes:bytes,limit_bytes:(i===0?110:i===1?80:120)*GiB,
+      budget_source:'default',level:['over','warning','normal','normal','unknown'][i]||'normal',
+      complete:i!==4,last_seen:at(40),delta_bytes:i===4?null:5*1024**2,delta_day_bytes:i===4?null:102403995,
+      forecast_days:i===0||i===4?null:161,history,
+      roots:[
+        {path,label:'示例工程',kind:'project',bytes,basis:'工程仓库',owners:['project-'+i],complete:true,files:219,issue:null},
+        {path:'/Volumes/External/associated/files-'+i,label:'示例关联',kind:i===4?'offline':'external',bytes:i===4?null:350000,basis:'同名缓存',owners:['project-'+i],complete:i!==4,files:9,issue:i===4?'无法读取外部目录':null}
+      ]
+    }
+  })
+  return {
+    scanning:false,progress:{done:10,total:20,label:'正在核对关联目录'},last_error:null,interval_seconds:1800,last_scan:at(40),started_at:at(38),duration_seconds:32,sample_count:41,
+    disk:{free_bytes:220*GiB,total_bytes:926*GiB,floor_bytes:100*GiB}, projects,other:[
+      {path:'/Users/sample/.cache/common',label:'公共缓存',kind:'shared',bytes:2*GiB,basis:'多项目使用',owners:['project-0','project-1'],complete:true,files:300,issue:null},
+      {path:'/Users/sample/cache-test',label:'疑似缓存',kind:'unassigned',bytes:15*GiB,basis:'未匹配同名仓库',owners:[],complete:true,files:548,issue:null}
+    ],warnings:['测试 · 外部目录无法读取'],scopes:['~/projects','~/research'],excluded:['排除云端占位文件'],volume_history:[],shared_bytes:2*GiB,unassigned_bytes:15*GiB,
+    watching:true,last_full_scan:at(40),sample_type:'full'
+  }
+}
+
+test('monitor supports sparse histories, warning drill-down, budget preview and mobile', {timeout:30000}, async t=>{
+  const root=resolve('monitor-dist')
+  await mkdir('.lab',{recursive:true})
+  const work=await mkdtemp(resolve('.lab/monitor-ui-'))
+  const browser=await chromium.launch({executablePath:process.env.HBDATA_TEST_CHROMIUM})
+  t.after(()=>browser.close())
+  const page=await browser.newPage({viewport:{width:1392,height:885}})
+  page.setDefaultTimeout(3000)
+  const errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  const view=supplied(),actions=[]
+  let calls=0
+  const base='http://127.0.0.1:51719'
+  await page.route('**/*',async route=>{
+    const request=route.request()
+    const url=new URL(request.url())
+    if(url.origin!==base || url.href.includes('offline-token')) {
+      errors.push('Unexpected request or credential in URL')
+      return route.abort()
+    }
+    if(url.pathname.startsWith('/api/v1/monitor')){
+      assert.equal(request.headers().authorization,'Bearer offline-token')
+      if(request.method()==='POST'){
+        assert.equal(request.headers()['x-hbdata-request'],'1')
+        const params=request.postDataJSON()
+        actions.push({path:url.pathname,params})
+        if(url.pathname.endsWith('/scan'))view.scanning=true
+        else if(url.pathname.endsWith('/budget')){
+          const p=view.projects.find(p=>p.id===params.project_id)
+          p.limit_bytes=params.limit_bytes
+          p.budget_source='custom'
+          p.level='normal'
+        }
+        return route.fulfill({json:{ok:true}})
+      }
+      calls++
+      return route.fulfill({json:view})
+    }
+    const path=url.pathname==='/monitor'?'/index.html':url.pathname
+    assert.ok(path==='/index.html'||/^\/(assets\/[\w.-]+|mark.svg)$/.test(path))
+    return route.fulfill({path:root+path})
+  })
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const click=async name=>button(name).click()
+  const shot=async name=>{
+    if(process.env.HBDATA_TEST_SCREENSHOTS)await page.screenshot({path:work+'/'+name+'.png'})
+  }
+  if(process.env.HBDATA_TEST_SCREENSHOTS)console.log('Test screenshots:',work)
+  await page.goto(base+'/monitor#token=offline-token')
+  await page.getByRole('heading',{name:'项目空间监控'}).waitFor()
+  assert.equal(page.url(),base+'/monitor')
+  assert.equal(await button('登记项目').count(),0)
+  await shot('desktop')
+  await click('查看预警')
+  assert.equal(await page.locator('.obs-item').count(),2)
+  await click('research-fixture')
+  await shot('project')
+  const slider=page.getByRole('slider')
+  await slider.focus()
+  await page.keyboard.press('ArrowLeft')
+  assert.equal(await slider.getAttribute('aria-valuenow'),'39')
+  await click('调整预算')
+  await page.getByLabel('监控预算（GiB）').fill('250')
+  await click('预览变更')
+  assert.equal(actions.length,0)
+  await click('确认预算')
+  await button('调整预算').waitFor()
+  assert.deepEqual(actions,[{path:'/api/v1/monitor/budget',params:{project_id:'project-0',limit_bytes:250*GiB}}])
+  await click('关闭')
+  await click('监控范围')
+  await click('查看待核实项目')
+  await click('offline-example')
+  await page.getByText('无法读取外部目录',{exact:true}).waitFor()
+  await click('关闭')
+  await page.locator('.obs-tabs button').nth(1).click()
+  await page.getByText('公共缓存',{exact:true}).waitFor()
+  await page.locator('.obs-tabs button').nth(2).click()
+  await page.getByText('疑似缓存',{exact:true}).waitFor()
+  await page.locator('.obs-tabs button').nth(0).click()
+  await page.getByLabel('筛选项目').selectOption('direct')
+  assert.equal(await page.locator('.obs-item').count(),1)
+  await page.getByLabel('筛选项目').selectOption('all')
+  await page.getByLabel('搜索项目或路径').fill('robot-demo')
+  assert.equal(await page.locator('.obs-item').count(),1)
+  await page.getByLabel('搜索项目或路径').fill('')
+  for (const width of [1152,980,810,769,390,330]){
+    await page.setViewportSize({width,height:860})
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width)
+    if([980,390].includes(width))await shot('width-'+width)
+  }
+  await click('robot-demo')
+  await shot('detail-mobile')
+  assert.ok(await page.locator('dialog').evaluate(d=>d.scrollWidth<=d.clientWidth))
+  await click('关闭')
+  await click('重新扫描')
+  await page.getByRole('status').getByText('扫描中',{exact:true}).waitFor()
+  assert.equal(actions.at(-1).path,'/api/v1/monitor/scan')
+  view.scanning=false
+  view.projects[0].history.length=1
+  view.projects[0].delta_bytes=null
+  await click('刷新')
+  await click('research-fixture')
+  await page.getByText(/已记录首次用量/).waitFor()
+  await click('关闭')
+  await click('断开连接')
+  await page.getByRole('heading',{name:'连接空间监控'}).waitFor()
+  assert.ok(calls>=4)
+  assert.deepEqual(errors,[])
+})

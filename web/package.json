@@ -1,0 +1,24 @@
+{
+  "name": "hbdata-console",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "test": "npm run build && npm run build:monitor && node --test tests/*.test.mjs",
+    "build:monitor": "tsc --noEmit && node --input-type=module -e \"import { build } from 'vite'; await build({build:{outDir:'monitor-dist',emptyOutDir:false}})\"",
+    "test:monitor": "npm run build:monitor && node --test tests/monitor.test.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.562.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}
