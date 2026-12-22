@@ -4,10 +4,6 @@ from __future__ import annotations
 
 import copy
 import os
-import subprocess
-import sys
-import threading
-import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hbdata.catalog import GiB, Problem
-from hbdata.events import DirectoryEvents
 from hbdata.history import History, chart, trends
 from hbdata.monitor import create_monitor_app
 from hbdata.observer import Observer
@@ -146,7 +141,7 @@ def test_trends_dont_invent_history():
 
 def test_passive_app_has_no_managed_store_routes(sample):
     root, _, _, _, state = sample
-    observer = Observer(root, state, watch=False)
+    observer = Observer(root, state)
     token = uuid4().hex
     with TestClient(
         create_monitor_app(observer, token, "test"), base_url="http://127.0.0.1:9876"
@@ -159,11 +154,12 @@ def test_passive_app_has_no_managed_store_routes(sample):
         assert client.get(api, headers={"Origin": "http://localhost:3333"}).status_code == 403
         assert client.post(api + "/scan", json={}).status_code == 403
         client.headers.update({"X-HBData-Request": "1"})
-        for _ in range(200):
-            response = client.get(api).json()
-            if response["sample_count"]:
-                break
-            time.sleep(0.02)
+        assert client.get(api).json()["sample_count"] == 0
+        assert not (state / "observations.sqlite").exists()
+        assert client.post(api + "/scan", json={}).json() == {"scanning": False}
+        response = client.get(api).json()
+        assert not response["watching"] and not response["scanning"]
+        assert response["interval_seconds"] == 0 and response["sample_count"] == 1
         assert len(response["projects"]) == 2
         pid = response["projects"][0]["id"]
         payload = {"project_id": pid, "limit_bytes": 120}
@@ -171,6 +167,7 @@ def test_passive_app_has_no_managed_store_routes(sample):
         assert client.post(api + "/budget", json=payload).status_code == 200
         assert client.get(api).json()["projects"][0]["level"] == "over"
         assert client.post(api + "/scan", json={}).status_code == 200
+        assert client.get(api).json()["sample_count"] == 2
         for method in [
             "projects.register",
             "maintenance.quarantine",
@@ -179,24 +176,6 @@ def test_passive_app_has_no_managed_store_routes(sample):
         ]:
             assert client.post("/api/v1/" + method, json={}).status_code in (404, 405)
         assert not (state / "catalog.sqlite").exists()
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
-def test_native_event_received(sample):
-    _, parent, _, _, _ = sample
-    signal = threading.Event()
-
-    def notify(paths):
-        if paths and any(Path(p) == parent for p in paths):
-            signal.set()
-
-    watch = DirectoryEvents([parent], notify)
-    try:
-        assert watch.start()
-        subprocess.run(["/usr/bin/touch", str(parent / "observer-test")], check=True)
-        assert signal.wait(timeout=8)
-    finally:
-        watch.close()
 
 
 def test_incremental_refresh_does_not_create_unmeasured_samples(sample):

@@ -3,7 +3,7 @@ import { ArrowRight, ChartNoAxesCombined, ChevronRight, Database, FolderTree, Se
 import { describe } from './api'
 import { Dialog, ErrorNotice, Facts } from './components'
 import { GiB, number, size, when } from './format'
-import { duration, isDirect, kindText, pretty, readings, type Snapshot, type Watched } from './monitorModel'
+import { isDirect, kindText, pretty, readings, type Snapshot, type Watched } from './monitorModel'
 import { Delta, MonitorBudget, Paths, WatchLevel, usage } from './MonitorList'
 import { History } from './Trends'
 
@@ -53,8 +53,8 @@ function forecast(p:Watched) {
   return p.forecast_days<1?'不足 1 天':'约 '+Math.ceil(p.forecast_days)+' 天'
 }
 
-export function ProjectInspector({project:p,data,close,assign,select}:{
-  project:Watched;data:Snapshot;close:()=>void;assign:(bytes:number|null)=>Promise<void>;select:(id:string)=>void
+export function ProjectInspector({project:p,data,scanning,close,assign,select}:{
+  project:Watched;data:Snapshot;scanning:boolean;close:()=>void;assign:(bytes:number|null)=>Promise<void>;select:(id:string)=>void
 }) {
   const [editing,edit]=useState(false)
   const [busy,wait]=useState(false)
@@ -83,7 +83,7 @@ export function ProjectInspector({project:p,data,close,assign,select}:{
         </section>
         <section>
           <div className="obs-side"><h2><Settings2 size={17}/>监控预算</h2>
-            {!editing && <button disabled={busy} className="link" onClick={()=>edit(true)}>调整预算</button>}
+            {!editing && <button disabled={busy||scanning} className="link" onClick={()=>edit(true)}>调整预算</button>}
           </div>
           <MonitorBudget project={p}/>
           <div className="obs-side obs-summary-line">
@@ -128,15 +128,14 @@ export function Scope({ data, close, filter }:{ data: Snapshot;close:()=>void;fi
           <h2>本机扫描</h2>
           <Facts items={[
             ['发现项目',number(data.projects.length)+' 个，其中 '+number(data.projects.filter(isDirect).length)+' 个直属 ~/projects'],
-            ['最近扫描',when(data.last_scan)+(data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 完整' : '')],
+            ['上次刷新',when(data.last_scan)+(data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 完整' : '')],
             ['完整扫描',when(data.last_full_scan)],
             ['最近耗时',data.duration_seconds==null?'—':Number(data.duration_seconds.toFixed(1))+' 秒'],
-            ['复核间隔',duration(data.interval_seconds)],
-            ['目录事件',data.watching?'正在监听':'当前未监听'],
+            ['更新方式','手动刷新'],
             ['磁盘空闲',size(data.disk.free_bytes)+' / '+size(data.disk.total_bytes)],
             ['保护底线',size(data.disk.floor_bytes)],
           ]}/>
-          <p>「刷新」查看最新统计。「重新扫描」发起一次磁盘检查。监控只读取元数据，预算预警不会阻止项目写入或清理文件。</p>
+          <p>仅在点击「刷新」时核对项目与关联目录的元数据。预算仅用于提醒，不会限制项目写入或清理文件。</p>
         </section>
         {(incomplete.length>0 || data.warnings.length>0) && <section>
           <div className="obs-side"><h2>扫描提示</h2>{incomplete.length>0 && <button className="link" onClick={filter}>查看待核实项目 <ChevronRight size={15}/></button>}</div>

@@ -122,7 +122,7 @@ def trends(values, interval):
 
 
 class History:
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, *, readonly=False):
         self.lock = threading.RLock()
         self.path = folder / "observations.sqlite"
         for path in (self.path, folder / "observations.sqlite-journal"):
@@ -131,6 +131,16 @@ class History:
                 and (not path.exists() or path.is_file() and path.stat().st_nlink == 1),
                 "监控记录目录不安全",
             )
+        self.cached = None
+        if readonly:
+            if not self.path.exists():
+                self.db = sqlite3.connect(":memory:")
+                self.db.executescript(SCHEMA)
+            else:
+                self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+            self.db.row_factory = sqlite3.Row
+            self.db.executescript("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;")
+            return
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         os.chmod(self.path, 0o600)
         self.db.row_factory = sqlite3.Row
@@ -138,7 +148,6 @@ class History:
         journal = folder / "observations.sqlite-journal"
         if journal.exists():
             os.chmod(journal, 0o600)
-        self.cached = None
 
     def close(self):
         with self.lock:

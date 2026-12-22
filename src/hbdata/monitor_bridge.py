@@ -1,25 +1,24 @@
-"""One operation per authenticated SSH channel. Credentials stay on the observer host."""
+"""Execute one local or SSH storage request and exit. No HTTP service is required."""
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import re
+import sqlite3
 import sys
+from pathlib import Path
 
 from .catalog import MAX_BYTES, Problem
-from .monitor_session import HOST, private_file, state_folder
-
-API = "/api/v1/monitor"
-MAX_RESPONSE = 32 * 1024 * 1024
+from .monitor_session import state_folder
+from .observer import Observer
 
 
 def operation(message):
     if message == {"op": "snapshot"}:
-        return "", None
+        return "snapshot", ()
     if message == {"op": "scan"}:
-        return "/scan", b"{}"
+        return "scan", ()
     if isinstance(message, dict) and set(message) == {"op", "project_id", "limit_bytes"}:
         key, limit = message["project_id"], message["limit_bytes"]
         if (
@@ -28,62 +27,39 @@ def operation(message):
             and re.fullmatch(r"prj_[a-f0-9]{24}", key)
             and (limit is None or type(limit) is int and 0 < limit <= MAX_BYTES)
         ):
-            return "/budget", json.dumps({"project_id": key, "limit_bytes": limit}).encode()
-    raise ValueError("Unsupported monitor operation")
+            return "budget", (key, limit)
+    raise ValueError("Unsupported storage operation")
 
 
 def exchange(message):
-    suffix, body = operation(message)
-    with private_file(state_folder(create=False) / "session.json", os.O_RDONLY, "rb") as stream:
-        session = json.loads(stream.read(4097))
-    port, instance, token = session["port"], session["instance"], session["token"]
-    if (
-        type(port) is not int
-        or not 1024 <= port <= 65535
-        or not re.fullmatch(r"[a-f0-9]{36}", instance)
-        or not re.fullmatch(r"[a-zA-Z0-9_-]{48}", token)
-    ):
-        raise ValueError
-    conn = http.client.HTTPConnection(HOST, port, timeout=8)
-    try:
-        conn.request("GET", API + "/health")
-        health = conn.getresponse()
-        if (
-            health.status != 200
-            or health.will_close
-            or json.loads(health.read(256)) != {"instance": instance}
-        ):
-            raise ValueError
-        # Never reconnect between checking the instance and sending the bearer.
-        conn.auto_open = 0
-        headers = {"Authorization": "Bearer " + token}
-        if body is not None:
-            headers.update({"Content-Type": "application/json", "X-HBData-Request": "1"})
-        conn.request("GET" if body is None else "POST", API + suffix, body, headers)
-        reply = conn.getresponse()
-        if reply.status == 404 and suffix == "/budget":
-            return None
-        if reply.status != 200:
-            raise ValueError
-        data = reply.read(MAX_RESPONSE + 1)
-        if len(data) > MAX_RESPONSE or token.encode() in data or not data.startswith(b"{"):
-            raise ValueError
-        return data
-    finally:
-        conn.close()
+    op, args = operation(message)
+    observer = Observer(Path.home(), state_folder())
+    if op == "scan":
+        return observer.request_scan()
+    if op == "budget":
+        return observer.budget(*args)
+    return observer.snapshot()
 
 
 def main():
+    os.umask(0o077)
     try:
         data = sys.stdin.buffer.read(4097)
         if len(data) > 4096:
             raise ValueError
-        result = exchange(json.loads(data))
-        if result is None:
-            return 3
-        sys.stdout.buffer.write(result)
+        message = json.loads(data)
+        if message == {"op": "scan"}:
+            os.nice(6)
+        result = exchange(message)
+        sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
         return 0
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, Problem, http.client.HTTPException):
+    except Problem as exc:
+        if exc.code == "busy":
+            return 4
+        if exc.status == 404:
+            return 3
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
         return 1
 
 

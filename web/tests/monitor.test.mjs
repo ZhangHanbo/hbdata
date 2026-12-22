@@ -1,7 +1,7 @@
 // Offline browser contract test with generated metadata. Never enumerate a user's projects.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir,mkdtemp,readFile } from 'node:fs/promises'
+import { mkdir,mkdtemp } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { chromium } from 'playwright'
 
@@ -30,12 +30,12 @@ function supplied(){
     }
   })
   return {
-    scanning:false,progress:{done:10,total:20,label:'正在核对关联目录'},last_error:null,interval_seconds:1800,last_scan:at(40),started_at:at(38),duration_seconds:32,sample_count:41,
+    scanning:false,progress:{done:10,total:20,label:'正在核对关联目录'},last_error:null,interval_seconds:0,last_scan:at(40),started_at:at(38),duration_seconds:32,sample_count:41,
     disk:{free_bytes:220*GiB,total_bytes:926*GiB,floor_bytes:100*GiB}, projects,other:[
       {path:'/Users/sample/.cache/common',label:'公共缓存',kind:'shared',bytes:2*GiB,basis:'多项目使用',owners:['project-0','project-1'],complete:true,files:300,issue:null},
       {path:'/Users/sample/cache-test',label:'疑似缓存',kind:'unassigned',bytes:15*GiB,basis:'未匹配同名仓库',owners:[],complete:true,files:548,issue:null}
     ],warnings:['测试 · 外部目录无法读取'],scopes:['~/projects','~/research'],excluded:['排除云端占位文件'],volume_history:[],shared_bytes:2*GiB,unassigned_bytes:15*GiB,
-    watching:true,last_full_scan:at(40),sample_type:'full'
+    watching:false,last_full_scan:at(40),sample_type:'full'
   }
 }
 
@@ -46,11 +46,21 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   const browser=await chromium.launch({executablePath:process.env.HBDATA_TEST_CHROMIUM})
   t.after(()=>browser.close())
   const page=await browser.newPage({viewport:{width:1392,height:885}})
-  page.setDefaultTimeout(3000)
+  page.setDefaultTimeout(4500)
+  await page.clock.install()
+  await page.addInitScript(()=>{
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    window.timeouts = []
+    AbortSignal.timeout = delay=>{
+      window.timeouts.push(delay)
+      return timeout(delay)
+    }
+  })
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
   const view=supplied(),actions=[]
-  let calls=0
+  let calls=0,fail=false,complete
+  const ready=new Promise(resolve=>{complete=resolve})
   const base='http://127.0.0.1:51719'
   await page.route('**/*',async route=>{
     const request=route.request()
@@ -65,7 +75,15 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
         assert.equal(request.headers()['x-hbdata-request'],'1')
         const params=request.postDataJSON()
         actions.push({path:url.pathname,params})
-        if(url.pathname.endsWith('/scan'))view.scanning=true
+        if(url.pathname.endsWith('/scan')){
+          if(fail) return route.fulfill({status:503,json:{error:{message:'模拟刷新失败'}}})
+          await ready
+          view.last_scan=at(41)
+          view.sample_count++
+          view.projects[0].history.length=1
+          view.projects[0].delta_bytes=null
+          return route.fulfill({json:{scanning:false}})
+        }
         else if(url.pathname.endsWith('/budget')){
           const p=view.projects.find(p=>p.id===params.project_id)
           p.limit_bytes=params.limit_bytes
@@ -91,6 +109,17 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   await page.getByRole('heading',{name:'项目空间监控'}).waitFor()
   assert.equal(page.url(),base+'/monitor')
   assert.equal(await button('登记项目').count(),0)
+  const stamp=page.locator('.obs-refresh time')
+  const firstStamp=view.last_scan
+  assert.equal(await stamp.getAttribute('datetime'),firstStamp)
+  assert.equal(await button('重新扫描').count(),0)
+  assert.equal(await button('刷新').count(),1)
+  assert.equal(await page.getByText(/复核|监听/).count(),0)
+  await page.clock.fastForward(120000)
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))
+  await page.waitForTimeout(80)
+  assert.equal(calls,1)
+  assert.equal(actions.length,0)
   await shot('desktop')
   await click('查看预警')
   assert.equal(await page.locator('.obs-item').count(),2)
@@ -124,7 +153,7 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   await page.getByLabel('搜索项目或路径').fill('robot-demo')
   assert.equal(await page.locator('.obs-item').count(),1)
   await page.getByLabel('搜索项目或路径').fill('')
-  for (const width of [1152,980,810,769,390,330]){
+  for (const width of [1152,980,810,769,390,330,320]){
     await page.setViewportSize({width,height:860})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width)
     if([980,390].includes(width))await shot('width-'+width)
@@ -133,18 +162,41 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   await shot('detail-mobile')
   assert.ok(await page.locator('dialog').evaluate(d=>d.scrollWidth<=d.clientWidth))
   await click('关闭')
-  await click('重新扫描')
-  await page.getByRole('status').getByText('扫描中',{exact:true}).waitFor()
-  assert.equal(actions.at(-1).path,'/api/v1/monitor/scan')
-  view.scanning=false
-  view.projects[0].history.length=1
-  view.projects[0].delta_bytes=null
+  assert.equal(calls,2)
+  assert.equal(await stamp.getAttribute('datetime'),firstStamp)
+  fail=true
   await click('刷新')
+  await page.getByRole('alert').getByText(/模拟刷新失败/).waitFor()
+  assert.equal(await stamp.getAttribute('datetime'),firstStamp)
+  assert.equal(calls,2)
+  fail=false
+  await click('刷新')
+  await button('刷新中…').waitFor()
+  assert.ok(await button('刷新中…').isDisabled())
+  assert.equal(await stamp.getAttribute('datetime'),firstStamp)
+  assert.ok(await button('research-fixture').isVisible())
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320)
+  await page.clock.fastForward(90000)
+  assert.equal(calls,2)
+  assert.deepEqual(actions.slice(1),Array(2).fill({path:'/api/v1/monitor/scan',params:{}}))
+  assert.equal(await page.evaluate(()=>window.timeouts.at(-1)),600000)
+  complete()
+  await button('刷新').waitFor()
+  assert.equal(calls,3)
+  assert.notEqual(view.last_scan,firstStamp)
+  assert.equal(await stamp.getAttribute('datetime'),view.last_scan)
+  assert.equal(await page.getByRole('alert').count(),0)
   await click('research-fixture')
   await page.getByText(/已记录首次用量/).waitFor()
   await click('关闭')
   await click('断开连接')
   await page.getByRole('heading',{name:'连接空间监控'}).waitFor()
-  assert.ok(calls>=4)
+  assert.equal(calls,3)
+  Object.assign(view,{projects:[],last_scan:null,sample_count:0})
+  await page.goto(base+'/monitor#token=offline-token')
+  await page.reload()
+  await page.getByText('尚未刷新',{exact:true}).waitFor()
+  assert.equal(calls,4)
+  assert.equal(actions.length,3)
   assert.deepEqual(errors,[])
 })

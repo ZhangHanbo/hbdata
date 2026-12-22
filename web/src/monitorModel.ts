@@ -91,10 +91,6 @@ export function filterBy(project:Watched,filter:Filter) {
     default:return project.level===filter
   }
 }
-export function duration(seconds:number) {
-  return seconds%3600===0 ? seconds/3600+' 小时' : seconds%60===0 ? seconds/60+' 分钟' : seconds+' 秒'
-}
-
 export function formatPercent(f:number) {
   if (f>0 && f<0.001) return '<0.1%'
   if (f>0.999 && f<1) return '>99.9%'

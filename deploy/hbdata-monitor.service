@@ -1,16 +1,11 @@
 [Unit]
-Description=HBData passive project storage observer
+Description=HBData manual storage refresh
 
 [Service]
-Type=simple
+Type=oneshot
 WorkingDirectory=%h/projects/hbdata
-ExecStart=%h/projects/hbdata/.venv/bin/python -IB -m hbdata.monitor serve
+ExecStart=%h/projects/hbdata/.venv/bin/python -IB -m hbdata.monitor refresh
 UMask=0077
 NoNewPrivileges=true
 IOSchedulingClass=idle
-Restart=on-failure
-RestartSec=15
-TimeoutStopSec=90
-
-[Install]
-WantedBy=default.target
+TimeoutStartSec=600

@@ -1,4 +1,4 @@
-"""Local passive monitor. No managed-store endpoints, installation or project writes."""
+"""Optional foreground viewer for manual refreshes. No scan runs at startup."""
 
 from __future__ import annotations
 
@@ -11,11 +11,8 @@ import os
 import re
 import secrets
 import socket
-import subprocess
-import sys
 import time
 import webbrowser
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
@@ -54,15 +51,7 @@ def static_path():
 
 
 def create_monitor_app(observer: Observer, token: str, instance: str, stop=None):
-    @asynccontextmanager
-    async def lifespan(app):
-        observer.start()
-        try:
-            yield
-        finally:
-            observer.close()
-
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     @app.middleware("http")
     async def authorize(request: Request, call_next):
@@ -120,8 +109,7 @@ def create_monitor_app(observer: Observer, token: str, instance: str, stop=None)
 
     @app.post("/api/v1/monitor/budget")
     def change(body: BudgetRequest):
-        observer.history.budget(body.project_id, body.limit_bytes)
-        return {"ok": True}
+        return observer.budget(body.project_id, body.limit_bytes)
 
     @app.post("/api/v1/monitor/stop")
     def shutdown():
@@ -143,7 +131,7 @@ def create_monitor_app(observer: Observer, token: str, instance: str, stop=None)
     return app
 
 
-def serve(folder: Path):
+def serve(folder: Path, *, open_browser=False):
     os.umask(0o077)
     with (
         private_file(folder / "monitor.lock", os.O_RDWR | os.O_CREAT, "r+b") as lock,
@@ -152,18 +140,7 @@ def serve(folder: Path):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # A concurrent invocation may be finishing a previous session.
-            for _ in range(50):
-                if session(folder):
-                    return
-                time.sleep(0.1)
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                break
-            else:
-                return
+            raise Problem("busy", "独立查看器正在启动，请稍后再试。") from None
         try:
             listener.bind((HOST, PORT))
         except OSError:
@@ -190,11 +167,26 @@ def serve(folder: Path):
             state.truncate()
             state.flush()
             os.fsync(state.fileno())
+        if open_browser:
+            open_viewer(config)
         server.run(sockets=[listener])
 
 
+def open_viewer(cfg):
+    url = f"http://{HOST}:{cfg['port']}/monitor"
+    if not webbrowser.open(url + "#token=" + cfg["token"]):
+        raise Problem("browser", "浏览器未打开，请检查默认浏览器。")
+
+
 def session(folder):
+    # A stale session file is not evidence of a live viewer.
     try:
+        with private_file(folder / "monitor.lock", os.O_RDONLY, "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return None
+            except BlockingIOError:
+                pass
         with private_file(folder / "session.json", os.O_RDONLY, "r") as state:
             cfg = json.load(state)
         c = http.client.HTTPConnection(HOST, cfg["port"], timeout=1.0)
@@ -212,36 +204,23 @@ def session(folder):
 
 def launch(action):
     folder = state_folder()
-    if action == "serve":
-        serve(folder)
+    if action == "refresh":
+        os.nice(6)
+        Observer(Path.home(), folder).request_scan()
+        print("本次空间统计已完成。")
         return
     cfg = session(folder)
-    if not cfg and action in ("open", "start"):
-        with private_file(folder / "monitor.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a") as log:
-            subprocess.Popen(
-                [sys.executable, "-IB", "-m", "hbdata.monitor", "serve"],
-                cwd=folder,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-                close_fds=True,
-                start_new_session=True,
-            )
-        for _ in range(100):
-            time.sleep(0.15)
-            cfg = session(folder)
-            if cfg:
-                break
-        if not cfg:
-            raise Problem("unavailable", f"服务启动失败，请核对 {folder}/monitor.log")
-    if not cfg:
-        print("HBData 被动监控未运行。")
-        return
-    url = f"http://{HOST}:{cfg['port']}/monitor"
     if action == "open":
-        if not webbrowser.open(url + "#token=" + cfg["token"]):
-            raise Problem("browser", "浏览器未打开，请检查默认浏览器。")
-    elif action == "stop":
+        if cfg:
+            open_viewer(cfg)
+        else:
+            print("独立查看器在前台运行。仅在点击刷新后扫描。按 Ctrl+C 退出。", flush=True)
+            serve(folder, open_browser=True)
+        return
+    if not cfg:
+        print("当前为手动刷新模式，独立查看器未运行。")
+        return
+    if action == "stop":
         c = http.client.HTTPConnection(HOST, cfg["port"], timeout=5)
         try:
             c.request(
@@ -258,8 +237,7 @@ def launch(action):
                 raise Problem("failed", "监控服务未确认停止请求。")
         finally:
             c.close()
-        # Uvicorn closes the listener before finishing monitor shutdown.
-        # Do not race the winding-down scanner for the next launch.
+        # Wait until the foreground viewer has actually released its listener.
         with private_file(folder / "monitor.lock", os.O_RDWR, "r+b") as lock:
             for _ in range(300):
                 try:
@@ -267,16 +245,16 @@ def launch(action):
                 except BlockingIOError:
                     time.sleep(0.1)
                 else:
-                    print("被动监控已停止，历史记录保留。")
+                    print("独立查看器已停止，历史记录保留。")
                     return
-        raise Problem("shutdown", "后台服务正在完成停止操作，请稍后再启动。")
-    print(f"HBData 被动监控 · {url}\n仅限本机，使用 hbdata-monitor open 连接。")
+        raise Problem("shutdown", "独立查看器正在退出。")
+    print("独立查看器正在运行，仅手动刷新。")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HBData 本机只读空间监控")
+    parser = argparse.ArgumentParser(description="HBData 手动空间统计")
     parser.add_argument(
-        "action", choices=["open", "start", "status", "stop", "serve"], default="open", nargs="?"
+        "action", choices=["open", "refresh", "status", "stop"], default="open", nargs="?"
     )
     try:
         launch(parser.parse_args().action)

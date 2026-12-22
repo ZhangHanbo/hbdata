@@ -1,26 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
 import {
   ArrowRight, Check, ChevronRight, CircleHelp, Database,
-  FolderKanban, HardDrive, LogOut, Radio, RefreshCw, ScanLine, TriangleAlert,
+  FolderKanban, HardDrive, LogOut, Radio, RefreshCw, TriangleAlert,
 } from 'lucide-react'
 import { ApiError, describe, request } from './api'
 import { Brand, Empty, ErrorNotice } from './components'
 import { number, size, when } from './format'
-import { duration, filterBy, isDirect, type Filter, type Snapshot, type Watched } from './monitorModel'
+import { filterBy, isDirect, type Filter, type Snapshot, type Watched } from './monitorModel'
 import { ProjectInspector, Scope } from './MonitorDetails'
 import { MonitorList, type Tab } from './MonitorList'
 import './monitor.css'
 
 type LoginProps={connect:(token:string)=>void, message:string, loading:boolean, monitor?:boolean}
-
-function Progress({ data }: { data:Snapshot }) {
-  const { done, total, label } = data.progress
-  return <div className="obs-progress" role="status">
-    <div><ScanLine size={16}/><strong>扫描中</strong><span>{label || '正在发现工程与关联目录'}</span>
-      {total>0 && <b>{number(done)} / {number(total)}</b>}</div>
-    {total>0 ? <progress max={total} value={done}/> : <progress/>}
-  </div>
-}
 
 const palette=['#76e8be','#8bc4ff','#b8a1fe','#ffd188','#598582']
 function Distribution({ data, select }:{data:Snapshot,select:(p:Watched)=>void}) {
@@ -89,8 +80,8 @@ function Alerts({ data, filter }: { data:Snapshot; filter:(f:Filter)=>void }) {
   </section>
 }
 
-function Dashboard({ data, error, refresh, pending, scan, assign, disconnect, busy }: {
-  data:Snapshot; error:string; refresh:()=>void; pending:boolean; scan:()=>void; busy:boolean;
+function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }: {
+  data:Snapshot; error:string; refresh:()=>void; scanning:boolean; busy:boolean;
   assign:(id:string,bytes:number|null)=>Promise<void>; disconnect:()=>void
 }) {
   const [tab,changeTab]=useState<Tab>('projects')
@@ -124,8 +115,6 @@ function Dashboard({ data, error, refresh, pending, scan, assign, disconnect, bu
       <div className="obs-limit obs-side">
         <div className="row"><Brand/><span className="obs-separator"/><span title="预算仅预警，不限制写入" className="obs-title">只读监控</span></div>
         <div className="row">
-          <span className={'presence'+(error?' offline':'')}>{error?'连接待核对':'本机服务已连接'}</span>
-          <span className="obs-separator"/>
           <button className="obs-text-button" onClick={()=>setScope(true)}><CircleHelp size={16}/>监控范围</button>
           <button className="icon ghost" aria-label="断开连接" title="断开连接" onClick={disconnect}><LogOut size={17}/></button>
         </div>
@@ -133,26 +122,22 @@ function Dashboard({ data, error, refresh, pending, scan, assign, disconnect, bu
     </div>
     <main className="obs-limit obs-content">
       <header>
-        <div><h1>项目空间监控</h1>
-          <p>{data.last_scan ? '最近扫描 '+when(data.last_scan) : '正在建立首次用量基线'}
-            <span className="obs-mid">·</span>{data.watching?'监听目录变化':'按周期复核'}<span className="obs-period"> · 每 {duration(data.interval_seconds)} 复核</span>
-          </p>
-        </div>
-        <div className="row">
-          <button className="light" aria-label="刷新" disabled={pending || busy} title="刷新当前读数" onClick={refresh}>
-            <RefreshCw className={pending?'spin':''} size={15}/><span>刷新</span>
-          </button>
-          <button className="primary" onClick={scan} disabled={data.scanning || busy}>
-            <ScanLine size={16}/>{data.scanning || busy ? '扫描中…':'重新扫描'}
+        <h1>项目空间监控</h1>
+        <div className="row obs-refresh">
+          <span aria-live="polite">{data.last_scan ?
+            <>上次刷新 <time dateTime={data.last_scan}>{when(data.last_scan)}</time></> : '尚未刷新'}</span>
+          <button className="primary" disabled={busy} aria-busy={scanning} onClick={refresh}>
+            <RefreshCw className={scanning?'spin':''} size={15}/>{scanning?'刷新中…':'刷新'}
           </button>
         </div>
       </header>
-      {error && <ErrorNotice message={'页面保留上次读数。'+error}/>}
+      {error && <ErrorNotice message={(data.last_scan?'页面保留上次读数。':'')+error}/>}
       {data.last_error && <ErrorNotice message={'上次扫描异常。'+data.last_error}/>}
       {notice && <div role="status" className="toast"><Check size={16}/>{notice}</div>}
-      {data.scanning && <Progress data={data}/>}
       {!data.last_scan && data.projects.length===0 ? <section className="card">
-        <Empty title={data.scanning?'正在核对磁盘占用':'暂无扫描结果'}>读取文件和目录元数据，完成后自动展示首批结果。</Empty>
+        <Empty title={scanning?'正在核对磁盘占用':'暂无空间记录'}>
+          {scanning?'本次刷新可能需要几分钟。':'点击「刷新」首次统计项目和关联目录的占用。'}
+        </Empty>
       </section> : <>
         <div className="obs-summary">
           <Distribution data={data} select={p=>select(p.id)}/>
@@ -184,7 +169,7 @@ function Dashboard({ data, error, refresh, pending, scan, assign, disconnect, bu
     </main>
     {showScope && <Scope data={data} close={()=>setScope(false)} filter={()=>{setScope(false);filterTo('unknown')}}/>}
     {id && !selected && <div className="toast">本次未发现此项目。<button onClick={()=>select(undefined)}>关闭</button></div>}
-    {selected && <ProjectInspector key={selected.id} project={selected} data={data} close={()=>select(undefined)} select={select}
+    {selected && <ProjectInspector key={selected.id} project={selected} data={data} scanning={scanning} close={()=>select(undefined)} select={select}
       assign={async bytes=>{await assign(selected.id,bytes);setNotice('已更新项目预警预算')}}/>}
   </div>
 }
@@ -193,23 +178,19 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
   const [data,display]=useState<Snapshot>()
   const [loading,setLoading]=useState(false)
   const [error,report]=useState('')
-  const [busy,setBusy]=useState(false)
+  const [pending,setPending]=useState<'monitor/scan'|'monitor/budget'|null>(null)
   const active=useRef('')
   const sequence=useRef(0)
-  const fetching=useRef(false)
 
   const disconnect=useCallback(()=>{
     sequence.current++
     active.current=''
-    fetching.current=false
     display(undefined)
-    setBusy(false);setLoading(false);report('')
+    setPending(null);setLoading(false);report('')
   },[])
-  const refresh=useCallback(async(token=active.current,background=false)=>{
-    if (!token || (background && fetching.current)) return
-    fetching.current=true
-    const tag=++sequence.current
-    if (!background) setLoading(true)
+  const readSnapshot=useCallback(async(token:string,tag=++sequence.current)=>{
+    if(!token) return
+    setLoading(true)
     try {
       const next=await request<Snapshot>(token,'monitor')
       if(tag!==sequence.current) return
@@ -224,12 +205,12 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
       if(e instanceof ApiError && (e.status===401 || e.status===403)) disconnect()
       report(describe(e))
     } finally {
-      if(tag===sequence.current) {fetching.current=false;setLoading(false)}
+      if(tag===sequence.current) setLoading(false)
     }
   },[disconnect])
   useEffect(()=>{
     document.title='项目空间监控 · HBData'
-    if(initial) void refresh(initial)
+    if(initial) void readSnapshot(initial)
     const leave=()=>{active.current='';sequence.current++}
     const resume=(e:PageTransitionEvent)=>{if(e.persisted) disconnect()}
     window.addEventListener('pagehide',leave)
@@ -238,32 +219,25 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
       window.removeEventListener('pagehide',leave)
       window.removeEventListener('pageshow',resume)
     }
-  },[initial,refresh,disconnect])
+  },[initial,readSnapshot,disconnect])
 
-  const connected=!!data
-  useEffect(()=>{
-    if(!connected)return
-    const check=()=>{if(!document.hidden) void refresh(active.current,true)}
-    const timer=setInterval(check,data?.scanning?1500:15000)
-    document.addEventListener('visibilitychange',check)
-    return ()=>{clearInterval(timer);document.removeEventListener('visibilitychange',check)}
-  },[connected,data?.scanning,refresh])
-
-  async function mutate(op:string,body:object) {
+  async function mutate(op:'monitor/scan'|'monitor/budget',body:object) {
     const token=active.current
-    if(!token)return
-    setBusy(true)
+    const session=sequence.current
+    if(!token || pending)return
+    setPending(op)
+    report('')
     try {
       await request(token,op,body)
-      if(active.current===token)await refresh(token)
+      if(sequence.current===session)await readSnapshot(token,session)
     } catch(e) {
-      if(active.current!==token) return
-      if(e instanceof ApiError && e.status===401){disconnect();report(describe(e))}
+      if(sequence.current!==session) return
+      if(e instanceof ApiError && (e.status===401 || e.status===403)){disconnect();report(describe(e))}
       else throw e
-    } finally { setBusy(false) }
+    } finally { if(sequence.current===session)setPending(null) }
   }
-  if(!data) return <Login connect={refresh} message={error} loading={loading} monitor/>
-  return <Dashboard data={data} pending={loading} error={error} busy={busy} disconnect={disconnect}
-    refresh={()=>void refresh()} scan={()=>void mutate('monitor/scan',{}).catch(e=>report(describe(e)))}
+  if(!data) return <Login connect={readSnapshot} message={error} loading={loading} monitor/>
+  return <Dashboard data={data} scanning={pending==='monitor/scan'} error={error} busy={!!pending} disconnect={disconnect}
+    refresh={()=>void mutate('monitor/scan',{}).catch(e=>report(describe(e)))}
     assign={(project_id,limit_bytes)=>mutate('monitor/budget',{project_id,limit_bytes})}/>
 }

@@ -17,17 +17,13 @@
 .obs-top .row {gap:16px}
 .obs-separator {height:18px;width:1px;background:var(--line)}
 .obs-title {font-size:14px;font-weight:550;color:#5a6b76}
-.obs-top .presence {margin:0; padding:0;gap:9px}
 .obs-text-button {font-size:13px;color:#445961;font-weight:530}
 .obs-text-button:hover {color:var(--green)}
 .obs-content {padding-block:27px 36px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .obs header h1 {letter-spacing:-.4px;font-weight:670}
-.obs header p {display:flex;flex-wrap:wrap;gap:0 6px;font-size:12.5px}
-.obs header .obs-mid {margin-inline:1px}
-.obs-progress {padding:14px 18px;border:1px solid #cae5df;background:#f5fffa;border-radius:12px;font-size:13px;color:#195147}
-.obs-progress div{display:flex;align-items:center;gap:10px}
-.obs-progress span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.obs-progress progress{height:6px;display:block;width:100%;margin-top:9px;accent-color:var(--green)}
+.obs-refresh {color:var(--muted2);font-size:13px}
+.obs-refresh time {white-space:nowrap}
+.obs-refresh .primary {min-width:106px}
 .obs-summary {display:grid;grid-template-columns:minmax(0,1.84fr) minmax(342px,1fr);gap:16px}
 .obs-distribution,.obs-alerts {display:flex;flex-direction:column;justify-content:space-between;padding:21px var(--obs-pad);gap:15px}
 .obs-distribution {color:white;background:radial-gradient(ellipse at 0 100%,#0f5d53,transparent 70%),linear-gradient(114deg,#0a4841,#103439);border-color:#133f40}
@@ -203,7 +199,6 @@
   .obs-alert-body {gap:6%}
 }
 @media (max-width:785px) {
-  .obs-top .presence,.obs-top .presence+.obs-separator {display:none}
   .obs-summary {grid-template-columns:minmax(0,1fr)}
   .obs-alert-body {justify-content:flex-start}
   .obs-ring {width:124px}
@@ -220,8 +215,6 @@
   .obs-status {grid-column:3;grid-row:3;justify-content:flex-end}
   .obs-day {grid-column:2 / 4}
   .obs-quota {grid-column:span 2;padding:0}
-  .obs-period {display:none}
-  .obs-header .primary {flex:none}
   .obs-keys b {font-size:12px}
   .obs-list-filters select {min-width:0;flex:1;max-width:none}
   .obs-list-filters {flex-wrap:wrap}
@@ -237,10 +230,10 @@
   .obs-top .brand img {width:29px;height:29px}
   .obs-title {font-size:13px}
   .obs-top .obs-text-button {font-size:12px;gap:5px}
-  .obs header {align-items:flex-start;position:relative;justify-content:space-between;gap:0;padding-block:4px 25px}
+  .obs header {align-items:flex-start;flex-direction:column;gap:8px;padding:0}
+  .obs-refresh {width:100%;justify-content:space-between;font-size:12px}
+  .obs-refresh .primary {min-width:96px}
   .obs header h1 {font-size:21px;line-height:36px}
-  .obs header p {position:absolute;bottom:1px;font-size:11px;left:0}
-  .obs header .light span {display:none}
   .obs-distribution {gap:12px}
   .obs-distribution>.obs-side>span {font-size:11px}
   .obs-distribution>.obs-side h2 {font-size:14px}

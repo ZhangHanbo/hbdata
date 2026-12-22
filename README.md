@@ -1,14 +1,14 @@
 # HBData 0.2.0
 
-## 已有项目的被动监控
+## 已有项目的手动空间统计
 
-使用独立的监控管理台查看本机项目、关联目录、预算预警与用量历史。启动器仅在本机回环地址提供服务，无需改动被观察项目。首次扫描后自动建立提醒额度，后续按目录事件复测并定期全量对账。详见 [被动监控说明](docs/passive.md)。
+在 HBDaily 的「空间监控」选择本机或 5090。页面读取该主机上次保存的结果，点击「刷新」才扫描一次，按钮旁显示上次成功时间。无常驻监控、定时采样或页面轮询。已有预算和历史继续使用。详见[操作说明](docs/passive.md)。
+
+也可从 HBData 项目目录手动扫描一次，完成后自动退出。
 
 ```sh
-.venv/bin/python -IB -m hbdata.monitor open
+.venv/bin/python -IB -m hbdata.monitor refresh
 ```
-
-Linux / WSL2 节点可使用 [用户级服务](deploy/hbdata-monitor.service) 持续采样，并通过 SSH 接入 HBDaily。参见 [部署和连接说明](docs/passive.md#linux-与-wsl2-节点)。
 
 ## 统一存储开发预览
 

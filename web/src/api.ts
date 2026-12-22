@@ -26,10 +26,13 @@ export async function request<T>(token: string, operation: string, data?: object
       redirect: 'error',
       mode: 'same-origin',
       cache: 'no-store',
-      signal: AbortSignal.timeout(data === undefined ? 15000 : 60000),
+      signal: AbortSignal.timeout(data === undefined ? 15000 : operation === 'monitor/scan' ? 600000 : 60000),
       body: data === undefined ? undefined : JSON.stringify(data),
     })
   } catch {
+    if (operation === 'monitor/scan') {
+      throw new ApiError(0, 'NETWORK', '未收到刷新结果，请稍后重新打开页面核对上次刷新时间。')
+    }
     throw new ApiError(0, 'NETWORK', data === undefined
       ? '无法连接本机服务。请确认服务正在运行后重试。'
       : '服务未返回操作结果。请先刷新并核对审计记录，避免重复提交。')
