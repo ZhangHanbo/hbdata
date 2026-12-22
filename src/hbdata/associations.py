@@ -66,7 +66,9 @@ _ALIASES = {
     "datasets/arobot-cache": ("alpha_robot", "配套的标定与评估数据集"),
 }
 _CONVENTIONS = (".local/share", ".cache", "Library/Caches", "Library/Application Support")
-_DATA = ("datasets", "models", "data") if sys.platform.startswith("linux") else ("datasets", "models")
+DATA_CONTAINERS = ("datasets", "models")
+if sys.platform.startswith("linux"):
+    DATA_CONTAINERS += ("data", "release-staging", "refactor-backups")
 _SKIP = {
     "venv",
     "env",
@@ -175,6 +177,27 @@ def _entries(folder: Path):
         os.close(fd)
 
 
+def tool_roots(home: Path) -> dict[str, str]:
+    """Detect installed tools by layout, not by generic source names like 'go'."""
+    roots = {}
+    if _directory(home, home / "go/pkg/mod") == "dir":
+        roots["go/pkg/mod"] = "Go 模块缓存"
+    if all(_directory(home, home / "gems" / name) == "dir" for name in ("gems", "specifications")):
+        roots["gems"] = "RubyGems 依赖与缓存"
+    if _directory(home, home / "catkin_ws/src") == "dir":
+        for name in ("build", "devel"):
+            if _directory(home, home / "catkin_ws" / name) == "dir":
+                roots[f"catkin_ws/{name}"] = "Catkin 工作区 · " + name
+    with _entries(home) as (_, entries):
+        for entry in entries:
+            if re.fullmatch(r"cap-providers-[A-Za-z0-9_-]+", entry.name) and all(
+                _directory(home, home / entry.name / name) == "dir"
+                for name in ("uv-cache", "wheelhouse")
+            ):
+                roots[entry.name] = "CAP 运行环境与依赖缓存"
+    return roots
+
+
 def _project_links(home: Path, path: Path, roots: set[Path]):
     """Bound the association pass; the volume scanner handles full accounting."""
     if _directory(home, path) != "dir":
@@ -252,7 +275,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
         elif state in {"offline", "link"}:
             emit(path, owners, "offline", "路径不可核实或含链接，未扫描", label)
 
-    for relative, label in _SHARED.items():
+    for relative, label in (_SHARED | tool_roots(home)).items():
         if _directory(home, home / relative) == "missing":
             continue
         owners = set()
@@ -290,7 +313,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
         except OSError:
             warnings.append("控制器升级包的项目归属未核实。")
 
-    for relative in (*_CONVENTIONS, *_DATA):
+    for relative in (*_CONVENTIONS, *DATA_CONTAINERS):
         base = home / relative
         state = _directory(home, base)
         if state == "missing":
@@ -317,7 +340,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
                         consider(path, candidates, "external", "名称与唯一项目匹配")
                     elif len(candidates) > 1:
                         consider(path, candidates, "shared", "存在同名项目，单列计量")
-                    elif relative in _DATA:
+                    elif relative in DATA_CONTAINERS:
                         consider(path, [], "unassigned", "数据目录归属待核实")
         except OSError:
             warnings.append(f"~/{relative} 未完成目录匹配。")
@@ -350,7 +373,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
             relative = target.relative_to(home).parts
             if len(relative) < 2:
                 continue
-            inside_data = relative[0] in _DATA and all(_public(x) for x in relative[1:])
+            inside_data = relative[0] in DATA_CONTAINERS and all(_public(x) for x in relative[1:])
             known_root = next(
                 (
                     p

@@ -12,6 +12,8 @@ import stat
 import sys
 from pathlib import Path
 
+from .associations import DATA_CONTAINERS, tool_roots
+
 _OPEN_DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
 _DATALESS = getattr(stat, "SF_DATALESS", 0x40000000 if sys.platform == "darwin" else 0)
 _MAX_DEPTH = 24
@@ -19,9 +21,7 @@ _MAX_DIRS = 120_000
 _MAX_ENTRIES = 2_000_000
 # External assets/caches are inspected by the association layer. Never turn a
 # Git LFS data repository into a separate code project just because of .git.
-_EXTERNAL = {"models", "datasets", "hbdaily 知识库", "anaconda3", "miniconda3", "miniforge3"}
-if sys.platform.startswith("linux"):
-    _EXTERNAL.add("data")
+_EXTERNAL = {*DATA_CONTAINERS, "hbdaily 知识库", "anaconda3", "miniconda3", "miniforge3"}
 _PERSONAL = {
     "applications",
     "library",
@@ -182,6 +182,7 @@ class _Scan:
         self.visited: set[tuple[int, int]] = set()
         self.entries = 0
         self.limit_hit = False
+        self.tools: set[Path] = set()
 
     def warn(self, path: Path, what: str):
         if len(self.warnings) < 30:
@@ -190,6 +191,8 @@ class _Scan:
             self.warnings.append("还有其他范围未核实，当前发现结果不完整。")
 
     def _skip(self, path: Path, inside: bool) -> bool:
+        if path in self.tools:
+            return True
         name = path.name.casefold()
         if (name.startswith(".") and name != ".github") or name.endswith(_BUNDLES):
             return True
@@ -383,6 +386,7 @@ def discover(home: Path) -> dict:
     try:
         fd = os.open(path, _OPEN_DIR)
         try:
+            scan.tools = {path / name for name in tool_roots(path)}
             scan.visit(fd, path, 0)
         finally:
             os.close(fd)

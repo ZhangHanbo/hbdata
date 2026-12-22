@@ -214,3 +214,55 @@ def test_incremental_refresh_does_not_create_unmeasured_samples(sample):
         assert by_name["main"]["delta_bytes"] is None
     finally:
         store.close()
+
+
+def test_tool_layouts_and_reclassification_preserve_history(sample):
+    home, _, _, _, state = sample
+    for path in (
+        "catkin_ws/src/robot/.git",
+        "catkin_ws/build/generated/.git",
+        "catkin_ws/devel/pkg/.git",
+        "go/pkg/mod/dependency/.git",
+        "go/src/myapp/.git",
+        "cap-providers-lab/uv-cache/archive-v0/pkg/.git",
+        "cap-providers-lab/wheelhouse",
+        "gems/gems/ruby-tool/.git",
+    ):
+        (home / path).mkdir(parents=True)
+    store = History(state)
+    try:
+        first = Survey(home).scan()
+        projects = {p["name"]: p for p in first["projects"]}
+        assert set(projects) == {"main", "nested", "robot", "myapp", "ruby-tool"}
+        old_id = projects["ruby-tool"]["id"]
+        store.record(first, 300 * GiB, 100000)
+        (home / "gems/specifications").mkdir()
+        for i in range(2):
+            report = Survey(home).scan()
+            shared = {p["path"] for p in report["other"] if p["kind"] == "shared"}
+            assert {
+                str(home / name)
+                for name in (
+                    "catkin_ws/build",
+                    "catkin_ws/devel",
+                    "go/pkg/mod",
+                    "gems",
+                    "cap-providers-lab",
+                )
+            } <= shared
+            store.record(report, 300 * GiB, 101000 + i * 1000)
+            snapshot = store.snapshot(900)
+            assert {p["name"] for p in snapshot["projects"]} == {"main", "nested", "robot", "myapp"}
+            assert not snapshot["warnings"]
+        assert (
+            store.db.execute("SELECT COUNT(*) FROM points WHERE project=?", (old_id,)).fetchone()[0]
+            == 2
+        )
+        assert (
+            store.db.execute(
+                "SELECT used FROM points WHERE project=? AND sample=1", (old_id,)
+            ).fetchone()[0]
+            is not None
+        )
+    finally:
+        store.close()

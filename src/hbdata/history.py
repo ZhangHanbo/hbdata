@@ -47,6 +47,12 @@ def suggested_limit(used):
     return used + (20 if used >= 5 * GiB else 5) * GiB
 
 
+def _reclassified(path, data_roots):
+    # A dependency previously mistaken for a project now belongs to a metered
+    # data directory. Keep its history, without treating it as a missing repo.
+    return any(path == root or path.startswith(root + "/") for root in data_roots)
+
+
 def signature(project):
     return sha(
         encode(
@@ -153,6 +159,16 @@ class History:
                 for k, v in report.items()
                 if k not in ("projects", "other", "observed", "measured_projects")
             }
+            meta["data_roots"] = sorted(
+                {
+                    row["path"]
+                    for group in (report["other"], *(p["roots"] for p in current))
+                    for row in group
+                    if row["kind"] in {"shared", "unassigned", "external"}
+                    and row["complete"]
+                    and row["path"].startswith("/")
+                }
+            )
             sample = self.db.execute(
                 "INSERT INTO samples(observed,mode,free,project_count,metadata) VALUES(?,?,?,?,?)",
                 (stamp, meta["sample_type"], free_bytes, len(current), encode(meta)),
@@ -205,6 +221,10 @@ class History:
                     "INSERT INTO points VALUES(?,?,?,?)", (pid, sample, value, signature(info))
                 )
             for pid in previous.keys() - seen:
+                if previous[pid]["last_sample"] < sample - 1 and _reclassified(
+                    json.loads(previous[pid]["body"])["path"], meta["data_roots"]
+                ):
+                    continue
                 if previous[pid]["last_sample"] == sample - 1 or meta["sample_type"] == "full":
                     self.db.execute("INSERT INTO points VALUES(?,?,NULL,'missing')", (pid, sample))
             self.db.execute(
@@ -260,9 +280,12 @@ class History:
             ).fetchone()[0]
             all_projects = []
             result = json.loads(last["metadata"])
+            data_roots = result.pop("data_roots", ())
             for rec in self.db.execute("SELECT * FROM projects"):
                 pid = rec["id"]
                 item = json.loads(rec["body"])
+                if rec["last_sample"] != last["id"] and _reclassified(item["path"], data_roots):
+                    continue
                 last_seen = self.db.execute(
                     "SELECT observed FROM samples WHERE id=?", (rec["last_sample"],)
                 ).fetchone()[0]
