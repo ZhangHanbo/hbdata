@@ -59,6 +59,9 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
   const view=supplied(),actions=[]
+  view.batch_id='legacy-41'
+  Object.assign(view.projects[4],{used_bytes:41*GiB,last_valid_bytes:17*GiB,verified_at:at(20),
+    last_valid_level:'over',pending_reason:'权限不足',level:'over'})
   let calls=0,fail=false,complete
   const ready=new Promise(resolve=>{complete=resolve})
   const base='http://127.0.0.1:51719'
@@ -76,13 +79,16 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
         const params=request.postDataJSON()
         actions.push({path:url.pathname,params})
         if(url.pathname.endsWith('/scan')){
+          assert.equal(url.searchParams.get('snapshot'),'true')
+          assert.match(url.searchParams.get('request_id'),/^[a-f0-9-]{36}$/)
           if(fail) return route.fulfill({status:503,json:{error:{message:'模拟刷新失败'}}})
           await ready
           view.last_scan=at(41)
           view.sample_count++
           view.projects[0].history.length=1
           view.projects[0].delta_bytes=null
-          return route.fulfill({json:{scanning:false}})
+          view.batch_id=url.searchParams.get('request_id')
+          return route.fulfill({json:{scanning:false,snapshot:view}})
         }
         else if(url.pathname.endsWith('/budget')){
           const p=view.projects.find(p=>p.id===params.project_id)
@@ -139,7 +145,10 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   await click('关闭')
   await click('监控范围')
   await click('查看待核实项目')
+  await page.getByText('上次 17 GiB',{exact:true}).waitFor()
+  await page.getByText('上次达到预算',{exact:true}).waitFor()
   await click('offline-example')
+  await page.getByText(/权限不足/).waitFor()
   await page.getByText('无法读取外部目录',{exact:true}).waitFor()
   await click('关闭')
   await page.locator('.obs-tabs button').nth(1).click()
@@ -182,7 +191,7 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   assert.equal(await page.evaluate(()=>window.timeouts.at(-1)),600000)
   complete()
   await button('刷新').waitFor()
-  assert.equal(calls,3)
+  assert.equal(calls,2)
   assert.notEqual(view.last_scan,firstStamp)
   assert.equal(await stamp.getAttribute('datetime'),view.last_scan)
   assert.equal(await page.getByRole('alert').count(),0)
@@ -191,12 +200,12 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   await click('关闭')
   await click('断开连接')
   await page.getByRole('heading',{name:'连接空间监控'}).waitFor()
-  assert.equal(calls,3)
+  assert.equal(calls,2)
   Object.assign(view,{projects:[],last_scan:null,sample_count:0})
   await page.goto(base+'/monitor#token=offline-token')
   await page.reload()
   await page.getByText('尚未刷新',{exact:true}).waitFor()
-  assert.equal(calls,4)
+  assert.equal(calls,3)
   assert.equal(actions.length,3)
   assert.deepEqual(errors,[])
 })

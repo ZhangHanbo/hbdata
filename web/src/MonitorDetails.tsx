@@ -73,9 +73,12 @@ export function ProjectInspector({project:p,data,scanning,close,assign,select}:{
           </div>
           <code title={p.path}>{pretty(p.path)}</code>
           <p>{[kindText[p.kind],p.basis].filter(Boolean).join(' · ')}</p>
-          {!p.complete && <div className="notice warning">本次用量不完整，预算状态待核实。不可访问的目录不会作为零用量处理。</div>}
+          {!p.complete && <div className="notice warning">
+            {p.pending_reason||'本次用量不完整，预算状态待核实。'}
+            {p.last_valid_bytes!=null ? ' 上次有效读数取自 '+when(p.verified_at??p.last_complete??null)+'，未计入本轮合计。' : ' 暂无有效读数。'}
+          </div>}
           <div className="obs-parts">
-            <div><span>{p.complete?'当前占用':'已知占用'}</span><strong>{usage(p.used_bytes)}</strong></div>
+            <div><span>{p.complete?'当前占用':'上次有效占用'}</span><strong>{usage(p.complete?p.used_bytes:p.last_valid_bytes??null)}</strong></div>
             <div><span>工程目录</span><strong>{usage(p.used_bytes==null || !p.roots.some(r=>r.kind==='project' && r.bytes!=null) ? null : p.code_bytes)}</strong></div>
             <div><span>关联目录</span><strong>{usage(p.used_bytes==null || (!p.external_bytes && p.roots.some(r=>r.kind==='offline' || (r.kind==='external' && r.bytes==null))) ? null : p.external_bytes)}</strong></div>
           </div>
@@ -106,7 +109,7 @@ export function ProjectInspector({project:p,data,scanning,close,assign,select}:{
         <section>
           <div className="obs-side"><h2><Database size={17}/>目录归属</h2><small>{number(p.roots.length)} 项</small></div>
           <Paths entries={p.roots} data={data}/>
-          {p.last_seen && <p>最近发现于 {when(p.last_seen)}{p.last_complete && !p.complete?' · 最近完整读数 '+when(p.last_complete):''}</p>}
+          {p.last_seen && <p>最近发现于 {when(p.last_seen)}{p.complete && p.verified_at && <> · {p.verification==='unchanged'?'已核实无变化':'已核实'} {when(p.verified_at)}</>}</p>}
         </section>
         {relatives.length>0 && <section>
           <h2><FolderTree size={17}/>相关项目</h2>
@@ -128,15 +131,16 @@ export function Scope({ data, close, filter }:{ data: Snapshot;close:()=>void;fi
           <h2>本机扫描</h2>
           <Facts items={[
             ['发现项目',number(data.projects.length)+' 个，其中 '+number(data.projects.filter(isDirect).length)+' 个直属 ~/projects'],
-            ['上次刷新',when(data.last_scan)+(data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 完整' : '')],
-            ['完整扫描',when(data.last_full_scan)],
-            ['最近耗时',data.duration_seconds==null?'—':Number(data.duration_seconds.toFixed(1))+' 秒'],
+            ['上次刷新',when(data.last_scan)+(data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 全量' : '')],
+            ['全量扫描',when(data.last_full_scan)],
+            ['扫描耗时',data.duration_seconds==null?'—':Number(data.duration_seconds.toFixed(1))+' 秒'],
             ['更新方式','手动刷新'],
             ['磁盘空闲',size(data.disk.free_bytes)+' / '+size(data.disk.total_bytes)],
             ['保护底线',size(data.disk.floor_bytes)],
           ]}/>
           <p>仅在点击「刷新」时核对项目与关联目录的元数据。预算仅用于提醒，不会限制项目写入或清理文件。</p>
         </section>
+        {data.fallback_reason && <p>扩大核查原因 · {data.fallback_reason}</p>}
         {(incomplete.length>0 || data.warnings.length>0) && <section>
           <div className="obs-side"><h2>扫描提示</h2>{incomplete.length>0 && <button className="link" onClick={filter}>查看待核实项目 <ChevronRight size={15}/></button>}</div>
           {incomplete.length>0 && <p>{incomplete.map(p=>p.name).join('、')} 的用量待核实。</p>}

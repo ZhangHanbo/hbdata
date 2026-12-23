@@ -104,8 +104,8 @@ def create_monitor_app(observer: Observer, token: str, instance: str, stop=None)
         return JSONResponse(await run_in_threadpool(observer.snapshot))
 
     @app.post("/api/v1/monitor/scan")
-    def scan():
-        return observer.request_scan()
+    def scan(snapshot: bool = False, request_id: str | None = None):
+        return observer.request_scan(snapshot=snapshot, request_id=request_id)
 
     @app.post("/api/v1/monitor/budget")
     def change(body: BudgetRequest):

@@ -209,7 +209,7 @@ def allocation(rows, readings):
     for path, row in rows.items():
         sample = readings[path]
         row.update(
-            bytes=sizes[path] if sample.present else None,
+            bytes=sizes[path] if sample.present and not sample.problems else None,
             complete=sample.present and not sample.problems,
             files=sample.files,
             issue="、".join(sorted(sample.problems)) or None,

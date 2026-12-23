@@ -31,6 +31,11 @@ export interface Watched {
   complete: boolean
   last_seen: string | null
   last_complete?: string | null
+  verification?: 'measured' | 'unchanged' | 'pending' | null
+  last_valid_bytes?: number | null
+  last_valid_level?: Level | null
+  verified_at?: string | null
+  pending_reason?: string | null
   delta_bytes: number | null
   delta_day_bytes: number | null
   forecast_days: number | null
@@ -58,6 +63,11 @@ export interface Snapshot {
   watching: boolean
   last_full_scan: string | null
   sample_type: 'full' | 'incremental'
+  batch_id?: string | null
+  verified_count?: number | null
+  pending_count?: number | null
+  last_success?: string | null
+  fallback_reason?: string | null
 }
 
 export const statusText: Record<Level,string> = {
@@ -97,4 +107,17 @@ export function formatPercent(f:number) {
   if (f>0.799 && f<0.8) return '>79.9%'
   if (f>1 && f<1.001) return '>100%'
   return Number((f*100).toFixed(1)).toLocaleString()+'%'
+}
+
+// Exclude partial values in older ledgers from today's totals and alerts.
+export function visibleSnapshot(data: Snapshot): Snapshot {
+  return {
+    ...data,
+    projects: data.projects.map(p=>
+      p.complete && p.verification!=='pending' && p.used_bytes!=null
+        ? p
+        : {...p,complete:false,used_bytes:null,level:'unknown',delta_bytes:null,
+           delta_day_bytes:null,forecast_days:null}
+    ),
+  }
 }

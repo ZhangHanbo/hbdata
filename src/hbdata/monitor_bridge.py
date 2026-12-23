@@ -19,6 +19,17 @@ def operation(message):
         return "snapshot", ()
     if message == {"op": "scan"}:
         return "scan", ()
+    if (
+        isinstance(message, dict)
+        and set(message) == {"op", "snapshot", "request_id"}
+        and message["op"] == "scan"
+        and message["snapshot"] is True
+        and isinstance(message["request_id"], str)
+        and re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", message["request_id"]
+        )
+    ):
+        return "scan", (message["request_id"],)
     if isinstance(message, dict) and set(message) == {"op", "project_id", "limit_bytes"}:
         key, limit = message["project_id"], message["limit_bytes"]
         if (
@@ -35,7 +46,7 @@ def exchange(message):
     op, args = operation(message)
     observer = Observer(Path.home(), state_folder())
     if op == "scan":
-        return observer.request_scan()
+        return observer.request_scan(snapshot=bool(args), request_id=args[0] if args else None)
     if op == "budget":
         return observer.budget(*args)
     return observer.snapshot()
@@ -48,14 +59,18 @@ def main():
         if len(data) > 4096:
             raise ValueError
         message = json.loads(data)
-        if message == {"op": "scan"}:
+        if isinstance(message, dict) and message.get("op") == "scan":
             os.nice(6)
         result = exchange(message)
-        sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
+        sys.stdout.buffer.write(
+            json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        )
         return 0
     except Problem as exc:
-        if exc.code == "busy":
+        if exc.code in {"busy", "stale"}:
             return 4
+        if exc.code == "unavailable":
+            return 5
         if exc.status == 404:
             return 3
         return 1

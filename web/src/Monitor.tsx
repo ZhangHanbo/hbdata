@@ -6,7 +6,7 @@ import {
 import { ApiError, describe, request } from './api'
 import { Brand, Empty, ErrorNotice } from './components'
 import { number, size, when } from './format'
-import { filterBy, isDirect, type Filter, type Snapshot, type Watched } from './monitorModel'
+import { filterBy, isDirect, visibleSnapshot, type Filter, type Snapshot, type Watched } from './monitorModel'
 import { ProjectInspector, Scope } from './MonitorDetails'
 import { MonitorList, type Tab } from './MonitorList'
 import './monitor.css'
@@ -29,7 +29,7 @@ function Distribution({ data, select }:{data:Snapshot,select:(p:Watched)=>void})
     </div>
     <div className="obs-usage">
       <strong>{known ? size(total).split(' ')[0] : '待核实'} <small>{known && size(total).split(' ')[1]}</small></strong>
-      <span>{data.projects.some(p=>!p.complete)?'部分目录待核实 · ':''}共享与待归属目录另计</span>
+      <span>{data.projects.some(p=>!p.complete)?'仅计已核实项目 · ':''}共享与待归属目录另计</span>
     </div>
     <div className="obs-segments" aria-hidden="true">{parts.map((entry,i)=>
       <i key={entry.p?.id || '_others'} style={{flex:entry.bytes, background:palette[i]}}/>)}</div>
@@ -105,6 +105,8 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
   }
   const alerts=data.projects.filter(p=>filterBy(p,'unknown')).length
   const multiple=data.sample_count>1
+  const last=data.last_success===undefined?data.last_scan:data.last_success
+  const verified=data.projects.filter(p=>p.complete).length
   const known=(kind:'shared'|'unassigned',bytes:number)=>{
     const entries=data.other.filter(r=>r.kind===kind)
     return entries.some(r=>!r.complete) ?
@@ -123,9 +125,11 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
     <main className="obs-limit obs-content">
       <header>
         <h1>项目空间监控</h1>
-        <div className="row obs-refresh">
-          <span aria-live="polite">{data.last_scan ?
-            <>上次刷新 <time dateTime={data.last_scan}>{when(data.last_scan)}</time></> : '尚未刷新'}</span>
+        <div className="row obs-refresh" data-sample-count={data.sample_count} data-batch-id={data.batch_id??undefined}>
+          <span aria-live="polite">{last ?
+            <>上次刷新 <time dateTime={last}>{when(last)}</time></> : data.last_scan?'暂无成功记录':'尚未刷新'}
+            {verified<data.projects.length && <small>已核实 {verified}/{data.projects.length}</small>}
+          </span>
           <button className="primary" disabled={busy} aria-busy={scanning} onClick={refresh}>
             <RefreshCw className={scanning?'spin':''} size={15}/>{scanning?'刷新中…':'刷新'}
           </button>
@@ -198,7 +202,7 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
         throw new ApiError(200,'FORMAT','监控响应不完整。')
       }
       active.current=token
-      display(next)
+      display(visibleSnapshot(next))
       report('')
     } catch(e) {
       if(tag!==sequence.current) return
@@ -228,8 +232,26 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
     setPending(op)
     report('')
     try {
-      await request(token,op,body)
-      if(sequence.current===session)await readSnapshot(token,session)
+      if(op==='monitor/scan' && data?.batch_id) {
+        const id=crypto.randomUUID()
+        let next:Snapshot|undefined
+        try {
+          const response=await request<{snapshot?:Snapshot}>(token,op+'?snapshot=true&request_id='+id,body)
+          next=response.snapshot
+        } catch(e) {
+          if(sequence.current!==session || !(e instanceof ApiError) || e.code!=='NETWORK')throw e
+          // Check the last commit after a lost response without starting another scan.
+          next=await request<Snapshot>(token,'monitor')
+          if(next.batch_id!==id)throw e
+        }
+        if(sequence.current!==session)return
+        if(next?.batch_id!==id || !next.disk || !Array.isArray(next.projects) || !Array.isArray(next.other) || !next.progress)
+          throw new ApiError(200,'FORMAT','未收到本次刷新结果，请重新打开页面核对。')
+        display(visibleSnapshot(next))
+      } else {
+        await request(token,op,body)
+        if(sequence.current===session)await readSnapshot(token,session)
+      }
     } catch(e) {
       if(sequence.current!==session) return
       if(e instanceof ApiError && (e.status===401 || e.status===403)){disconnect();report(describe(e))}

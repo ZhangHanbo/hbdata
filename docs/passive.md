@@ -42,4 +42,6 @@
 
 在两台机器的 `~/projects/hbdata` 准备相同版本的代码和虚拟环境，首次安装运行 `uv sync --locked --extra server --no-dev --python 3.11`。从常驻版本升级时，先在 Mac 运行旧版 `.venv/bin/python -IB -m hbdata.monitor stop`，在有旧用户服务的 Linux 上执行 `systemctl --user disable --now hbdata-monitor.service`。新版无需安装或启用服务。`deploy/hbdata-monitor.service` 只提供可选的单次手动命令，不含自启动配置。
 
-HBDaily 的私有 API 通过已验证主机密钥的 SSH 会话执行固定命令 `~/projects/hbdata/.venv/bin/python -IB -m hbdata.monitor_bridge`，每次只发送一条 JSON 消息到标准输入。允许的操作为 `{"op":"snapshot"}`、`{"op":"scan"}` 以及 `{"op":"budget","project_id":"…","limit_bytes":null}`。额度为正整数字节，null 恢复默认。每个请求独立执行一次，完成后退出。只有 scan 操作会扫描。标准输出只传回业务数据，成功返回 0，项目不存在返回 3，已有扫描在运行返回 4，其他失败返回非零。远端不可用时页面会提示错误，保持所选主机。
+HBDaily 的私有 API 通过已验证主机密钥的 SSH 会话执行固定命令 `~/projects/hbdata/.venv/bin/python -IB -m hbdata.monitor_bridge`，每次只发送一条 JSON 消息到标准输入。旧版兼容操作为 `{"op":"snapshot"}`、`{"op":"scan"}` 以及 `{"op":"budget","project_id":"…","limit_bytes":null}`。额度为正整数字节，null 恢复默认。每个请求独立执行一次，完成后退出。只有 scan 操作会扫描。标准输出只传回业务数据，成功返回 0，项目不存在返回 3，已有扫描在运行或批次过期返回 4，无可发布的有效结果返回 5，其他失败返回非零。远端不可用时页面会提示错误，保持所选主机。
+
+新版单次请求接口、增量核查、原生编译和回退选项见[按需增量刷新](adhoc.md)。
