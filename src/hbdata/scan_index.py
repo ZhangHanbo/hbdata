@@ -9,9 +9,12 @@ from collections import defaultdict
 from pathlib import Path
 
 from .catalog import check, encode
+from .scan_limits import ScanLimits
 from .usage import Reading
 
-VERSION = 1
+VERSION = 2
+_MAX_INDEX_BYTES = 16 * 1024 * 1024
+_MAX_ROOTS = 2 * ScanLimits.roots
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hb_roots(
@@ -59,7 +62,13 @@ class ScanIndex:
     def __init__(self, db, home: Path):
         self.sample = db.execute("SELECT coalesce(max(id),0) FROM samples").fetchone()[0]
         self.identity = [VERSION, sys.platform, str(home), home.stat().st_dev, home.stat().st_ino]
-        self.before = dict(db.execute("SELECT path,body FROM hb_roots"))
+        # Reject an oversized legacy cache before fetching or decoding its JSON.
+        count, size = db.execute(
+            "SELECT count(*),coalesce(sum(length(cast(path AS blob)) + "
+            "length(cast(body AS blob))),0) FROM hb_roots"
+        ).fetchone()
+        self.reset = count > _MAX_ROOTS or size > _MAX_INDEX_BYTES
+        self.before = {} if self.reset else dict(db.execute("SELECT path,body FROM hb_roots"))
         self.after = {}
         self.checkpoint = {}
         self.retry = set()
@@ -68,13 +77,21 @@ class ScanIndex:
         self.owners = {}
         self.reason = None
         self.valid = False
-        meta = db.execute("SELECT body FROM state WHERE key='incremental'").fetchone()
-        if meta:
+        meta = db.execute(
+            "SELECT body FROM state WHERE key='incremental' AND length(cast(body AS blob))<=?",
+            (_MAX_INDEX_BYTES,),
+        ).fetchone()
+        if meta and not self.reset:
             try:
                 data = json.loads(meta[0])
                 if data["identity"] == self.identity and data["sample"] == self.sample:
+                    links = 0
                     for path, body in self.before.items():
                         row = json.loads(body)
+                        links += len(row["links"])
+                        if links > ScanLimits.links:
+                            self.reset = True
+                            raise ValueError("Hard link index too large")
                         self.cache[path] = _as_reading(row)
                         self.cuts[path] = set(row["cuts"])
                         self.owners[path] = row["owner"]
@@ -114,18 +131,25 @@ class ScanIndex:
         """An unreadable peer must not silently turn a shared file into a private one."""
         retry = {path for path, r in readings.items() if not r.present or r.problems}
         missing = self.cache.keys() - readings.keys()
-        links = defaultdict(set)
+        # Keep only the first path for single-owner links instead of allocating
+        # hundreds of thousands of one-element sets across two generations.
+        links = {}
         owners = {p: r["project_id"] or r["kind"] for p, r in rows.items()}
         for collection in (self.cache, readings):
             for path, value in collection.items():
                 for inode in value.links:
-                    links[value.device, inode].add(path)
+                    key = (value.device, inode)
+                    first = links.setdefault(key, path)
+                    if isinstance(first, set):
+                        first.add(path)
+                    elif path != first:
+                        links[key] = {first, path}
         uncertain = set()
         moved = defaultdict(set)
         for path in readings.keys() - self.cache.keys():
             moved[owners[path]].add(path)
         for (dev, ino), peers in links.items():
-            if len(peers) < 2:
+            if isinstance(peers, str):
                 continue
             sizes = {
                 readings[p].links[ino]
@@ -163,16 +187,30 @@ class ScanIndex:
         }
         for path in missing & uncertain:
             self.after[path] = self.before[path]
+        if (
+            len(self.after) > _MAX_ROOTS
+            or sum(len(path.encode()) + len(body.encode()) for path, body in self.after.items())
+            > _MAX_INDEX_BYTES
+        ):
+            self.after = {}
+            self.reset = True
+            self.checkpoint = {}
+            self.retry.clear()
+            self.reason = "增量索引超限，下轮将全量核查"
         return bool(uncertain)
 
     def commit(self, db, sample):
         check(sample == self.sample + 1, "索引版本已变化，需重新刷新", "conflict", 409)
-        db.executemany(
-            "DELETE FROM hb_roots WHERE path=?", ((p,) for p in self.before.keys() - self.after.keys())
-        )
+        if self.reset:
+            db.execute("DELETE FROM hb_roots")
+        else:
+            db.executemany(
+                "DELETE FROM hb_roots WHERE path=?",
+                ((p,) for p in self.before.keys() - self.after.keys()),
+            )
         db.executemany(
             "INSERT INTO hb_roots VALUES(?,?) ON CONFLICT(path) DO UPDATE SET body=excluded.body",
-            ((p, body) for p, body in self.after.items() if body != self.before.get(p)),
+            ((p, body) for p, body in self.after.items() if self.reset or body != self.before.get(p)),
         )
         state = encode(
             {

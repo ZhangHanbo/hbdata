@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import usage
+from .scan_limits import Counter, Exhausted, ScanLimits
 
 
 class _Link(ct.Structure):
@@ -24,10 +25,11 @@ class _Totals(ct.Structure):
         ("count", ct.c_size_t),
         ("capacity", ct.c_size_t),
         ("links", ct.POINTER(_Link)),
+        ("link_change_ns", ct.c_uint64),
     ]
 
 
-_Cancelled = ct.CFUNCTYPE(ct.c_int)
+_Checkpoint = ct.CFUNCTYPE(ct.c_int, ct.c_size_t, ct.c_size_t)
 
 
 def build_path() -> tuple[Path, Path]:
@@ -59,10 +61,10 @@ def _library():
         lib.hb_walk.argtypes = [
             ct.c_int,
             ct.POINTER(_Totals),
-            ct.POINTER(ct.c_char_p),
+            ct.POINTER(ct.c_uint64),
             ct.c_size_t,
             ct.c_size_t,
-            _Cancelled,
+            _Checkpoint,
             ct.c_int,
         ]
         lib.hb_walk.restype = ct.c_int
@@ -78,22 +80,36 @@ def available() -> bool:
 
 
 def _read(lib, path: Path, children: set[str], cancel) -> usage.Reading | None:
-    prefix = str(path) + "/"
-    cuts = sorted(os.fsencode(p[len(prefix) :]) for p in children if p.startswith(prefix))
-    if any(b"\x00" in name for name in cuts):
-        return None
-    array = (ct.c_char_p * len(cuts))(*cuts)
-    check = _Cancelled(cancel.is_set) if cancel is not None else _Cancelled()
+    guard = cancel if isinstance(cancel, Counter) else None
+    limits = guard.limits if guard else ScanLimits.configured()
+    failed = []
+
+    @_Checkpoint
+    def checkpoint(entries, links):
+        # ctypes callbacks must never leak exceptions across the C boundary.
+        try:
+            if guard:
+                guard.step(entries, links, flush=True)
+            return 2 if cancel is not None and cancel.is_set() else 0
+        except BaseException as exc:  # noqa: BLE001 - captured and re-raised after C returns
+            failed.append(exc)
+            return 3
+
     totals = _Totals()
     fd = usage.open_dir(path)
     try:
         before = os.fstat(fd)
         if getattr(before, "st_flags", 0) & usage.DATALESS:
             return None
-        split = os.environ.get("HBDATA_NATIVE_THREADS") != "1"
-        status = lib.hb_walk(
-            fd, ct.byref(totals), array, len(cuts), max(map(len, cuts), default=0), check, split
-        )
+        cuts = sorted(i for dev, i in usage.child_ids(children) if dev == before.st_dev)
+        array = (ct.c_uint64 * len(cuts))(*cuts)
+        # The supervised reader pool already provides bounded concurrency.
+        split = not guard and os.environ.get("HBDATA_NATIVE_THREADS") != "1"
+        status = lib.hb_walk(fd, ct.byref(totals), array, len(cuts), limits.links, checkpoint, split)
+        if failed:
+            raise failed[0]
+        if status == 3:
+            raise Exhausted("达到本轮硬链接上限")
         if status == 2 or (cancel is not None and cancel.is_set()):
             raise InterruptedError
         if status != 0:
@@ -115,6 +131,7 @@ def _read(lib, path: Path, children: set[str], cancel) -> usage.Reading | None:
             files=totals.files,
             device=before.st_dev,
             links=links,
+            link_change_ns=totals.link_change_ns,
             present=True,
         )
     finally:

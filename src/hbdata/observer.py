@@ -1,19 +1,29 @@
-"""One-shot storage measurements. No watcher, scheduler or resident workers."""
+"""One-shot, lock-serialized observation writes. No scheduler or persistent worker."""
 
 from __future__ import annotations
 
-import fcntl
-import os
 import re
 import secrets
 import shutil
-from contextlib import closing
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
+from . import history_queue as fifo
+from . import history_safety as safety
+from . import monitor_runtime as runtime
 from .catalog import GiB, Problem
 from .history import History
-from .monitor_session import private_file
 from .survey import Survey
+
+
+@contextmanager
+def _errors():
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise safety.db_problem(exc) from exc
 
 
 class Observer:
@@ -21,83 +31,155 @@ class Observer:
         self.home = home
         self.folder = folder
 
-    def request_scan(self, *, snapshot=False, request_id=None):
-        from .scan_index import ScanIndex
+    def request_scan(self, *, snapshot=False, request_id=None, base_id=None):
+        """Synchronous library entry. All user-facing entry points supervise in a child."""
+        runtime.validate(request_id, base_id)
+        with _errors(), runtime.writer(self.folder, request_id or secrets.token_hex(16)):
+            return self._scan(snapshot, request_id, base_id, threading.Event())
 
-        if request_id is not None and (
-            not isinstance(request_id, str)
-            or not re.fullmatch(
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", request_id
-            )
-        ):
-            raise Problem("invalid", "请求编号无效", 422)
-        # The same per-host lock covers CLI, HBDaily and standalone requests.
-        with private_file(self.folder / "refresh.lock", os.O_RDWR | os.O_CREAT, "r+b") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Problem("busy", "该主机正在刷新，请等待本次扫描完成。", 409) from None
-            with closing(History(self.folder)) as history:
-                db = history.db
-                prior = db.execute(
-                    "SELECT sample FROM hb_requests WHERE request=?", (request_id,)
-                ).fetchone()
-                result = {"scanning": False}
-                if prior:
-                    if prior[0] != db.execute("SELECT max(id) FROM samples").fetchone()[0]:
-                        raise Problem("stale", "该批次已完成，请查看最新快照", 409)
-                else:
-                    survey = Survey(self.home)
-                    index = ScanIndex(db, self.home)
-                    index.prepare(survey, self.folder / "refresh.lock")
-                    report = survey.scan()
-                    volume = shutil.disk_usage(self.home)
-                    report.update(
-                        volume_total_bytes=volume.total,
-                        batch_id=request_id or secrets.token_hex(16),
-                        fallback_reason=index.reason,
-                        read_ids=report["measured_projects"],
-                        files_checked=sum(v.files for v in survey.cache.values() if v.present)
-                        if report["sample_type"] == "full"
-                        else sum(
-                            v.files
-                            for name, v in survey.cache.items()
-                            if v.present and name in survey.rechecked
-                        ),
-                    )
-                    history.record(report, volume.free, index=index)
+    def _scan(self, snapshot, request_id, base_id, cancel):
+        folder = safety.active(self.folder)
+        result = {"scanning": False}
+        survey = Survey(self.home)
+        survey.cancel_event = cancel
+        index = None
+        with closing(History(folder, readonly=True)) as prior:
+            if fifo.check_request(prior.db, request_id, base_id):
                 if snapshot:
-                    db.execute("BEGIN")
-                    result["snapshot"] = self._format(history.snapshot(0))
+                    result["snapshot"] = self._format(prior.snapshot(0))
                 return result
+            if fifo.exists(prior.db, "hb_roots"):
+                from .scan_index import ScanIndex
+
+                index = ScanIndex(prior.db, self.home)
+                index.prepare(survey, self.folder / "refresh.lock")
+        report = survey.scan()
+        if cancel.is_set():
+            raise InterruptedError
+        volume = shutil.disk_usage(self.home)
+        report.update(
+            volume_total_bytes=volume.total,
+            batch_id=request_id or secrets.token_hex(16),
+            fallback_reason=index.reason if index else None,
+            read_ids=report["measured_projects"],
+            files_checked=sum(
+                v.files
+                for name, v in survey.cache.items()
+                if v.present and (report["sample_type"] == "full" or name in survey.rechecked)
+            ),
+        )
+        if safety.capacity(folder):
+            try:
+                with closing(History(folder)) as history:
+                    history.record(report, volume.free, index=index, cancel=cancel)
+            except Problem as exc:
+                if exc.code != "space":
+                    raise
+            except sqlite3.Error as exc:
+                if safety.db_problem(exc).code != "space":
+                    raise
+            except OSError as exc:
+                if exc.errno not in {28, 69, 122}:
+                    raise
+            else:
+                if snapshot:
+                    try:
+                        with closing(History(folder, readonly=True)) as history:
+                            result["snapshot"] = self._format(history.snapshot(0))
+                    except (OSError, sqlite3.Error, Problem, ValueError, MemoryError):
+                        raise Problem("read_after_write", "已保存，请重试读取", 503) from None
+                return result
+        # No writes to the real catalog for a preview, including the incremental cursor.
+        with (
+            closing(History(folder, readonly=True)) as previous,
+            closing(History.preview(previous)) as preview,
+        ):
+            old = previous.snapshot(0)
+            preview.record(report, volume.free, cancel=cancel)
+            data = preview.snapshot(0)
+            stored = {p["id"]: p for p in old["projects"]}
+            for project in data["projects"]:
+                row = stored.get(project["id"], {})
+                for field in (
+                    "history",
+                    "delta_bytes",
+                    "delta_day_bytes",
+                    "forecast_days",
+                    "baseline_bytes",
+                ):
+                    project[field] = row.get(field, [] if field == "history" else None)
+            for field in (
+                "last_scan",
+                "last_success",
+                "last_full_scan",
+                "volume_history",
+                "sample_count",
+                "latest_id",
+                "evict_next",
+                "oldest_at",
+                "evict_through",
+            ):
+                data[field] = old[field]
+            data["saved"] = False
+            data["warnings"].append("历史库或磁盘可用空间不足，本次结果未保存。")
+            if snapshot:
+                result["snapshot"] = self._format(data, free=volume.free)
+            else:
+                result["saved"] = False
+        return result
 
     def budget(self, project_id, limit_bytes):
-        with closing(History(self.folder)) as history:
-            history.budget(project_id, limit_bytes)
+        with _errors(), runtime.writer(self.folder):
+            folder = safety.active(self.folder)
+            safety.preflight(folder)
+            if not safety.capacity(folder):
+                raise Problem("space", "磁盘或监控库空间不足，预算未修改", 507)
+            with closing(History(folder)) as history:
+                history.budget(project_id, limit_bytes)
         return {"ok": True}
 
-    def snapshot(self):
-        # Read exactly one committed sample, even across concurrent refreshes.
-        with closing(History(self.folder, readonly=True)) as history:
-            data = history.snapshot(0)
-        return self._format(data)
+    def recover(self, confirm):
+        if confirm is not True:
+            raise Problem("invalid", "请明确确认修复监控记录", 422)
+        with _errors(), runtime.writer(self.folder):
+            return safety.recover(self.folder)
 
-    def _format(self, data):
+    def cancel(self, request_id):
+        if not request_id:
+            raise Problem("invalid", "请提供刷新请求编号", 422)
+        return {"ok": runtime.running(self.folder, request_id)}
+
+    def detail(self, project_id, latest_id=None):
+        if not isinstance(project_id, str) or not re.fullmatch("prj_[a-f0-9]{24}", project_id):
+            raise Problem("invalid", "无效的项目编号", 422)
+        with _errors(), closing(History(safety.active(self.folder), readonly=True)) as history:
+            item = history.snapshot(0, project_id=project_id)
+            if "id" not in item:
+                raise Problem("not_found", "找不到项目", 404)
+            if latest_id is not None and latest_id != item["latest_id"]:
+                raise Problem("stale", "记录已更新，请重新读取", 409)
+            return item
+
+    def snapshot(self):
+        with _errors(), closing(History(safety.active(self.folder), readonly=True)) as history:
+            data = history.snapshot(0)
+        return self._format(data, scanning=runtime.running(self.folder))
+
+    def _format(self, data, *, free=None, scanning=False):
         points = data["volume_history"]
         total = data.pop("volume_total_bytes", None)
         if total is None and points:
-            # Legacy samples stored free space but not the volume capacity.
             total = shutil.disk_usage(self.home).total
         return {
             **data,
             "watching": False,
             "interval_seconds": 0,
-            "scanning": False,
+            "scanning": scanning,
             "started_at": None,
             "progress": {"done": 0, "total": 0, "label": ""},
             "last_error": None,
             "disk": {
-                "free_bytes": points[-1]["bytes"] if points else 0,
+                "free_bytes": free if free is not None else (points[-1]["bytes"] if points else 0),
                 "total_bytes": total or 0,
                 "floor_bytes": 100 * GiB,
             },

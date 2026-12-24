@@ -9,6 +9,7 @@ import { number, size, when } from './format'
 import { filterBy, isDirect, visibleSnapshot, type Filter, type Snapshot, type Watched } from './monitorModel'
 import { ProjectInspector, Scope } from './MonitorDetails'
 import { MonitorList, type Tab } from './MonitorList'
+import { MonitorStatus } from './MonitorStatus'
 import './monitor.css'
 
 type LoginProps={connect:(token:string)=>void, message:string, loading:boolean, monitor?:boolean}
@@ -80,7 +81,8 @@ function Alerts({ data, filter }: { data:Snapshot; filter:(f:Filter)=>void }) {
   </section>
 }
 
-function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }: {
+function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy, controls, detail }: {
+  controls: React.ReactNode; detail:(id:string,n:number)=>Promise<Watched>
   data:Snapshot; error:string; refresh:()=>void; scanning:boolean; busy:boolean;
   assign:(id:string,bytes:number|null)=>Promise<void>; disconnect:()=>void
 }) {
@@ -96,7 +98,21 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
     const timer=setTimeout(()=>setNotice(''),3500)
     return ()=>clearTimeout(timer)
   },[notice])
-  const selected=data.projects.find(p=>p.id===id)
+  const summary=data.projects.find(p=>p.id===id)
+  const [drill,setDrill]=useState<{id:string,data:Snapshot,project?:Watched,error?:string}>()
+  const needDetail=!!summary && !!data.compact && data.saved!==false && data.latest_id!=null
+  useEffect(()=>{
+    if(!needDetail || !id || data.latest_id==null) return
+    let current=true
+    detail(id,data.latest_id)
+      .then(project=>{
+        if(current) setDrill({id,data,project:visibleSnapshot({...data,projects:[project]}).projects[0]})
+      })
+      .catch(e=>{if(current) setDrill({id,data,error:describe(e)})})
+    return ()=>{current=false}
+  },[needDetail,id,data,detail])
+  const item=drill && drill.id===id && drill.data===data?drill:undefined
+  const selected=needDetail?item?.project:summary
   const filterTo=(f:Filter, panel:Tab='projects')=>{
     changeTab(panel)
     changeFilter(f)
@@ -105,7 +121,7 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
   }
   const alerts=data.projects.filter(p=>filterBy(p,'unknown')).length
   const multiple=data.sample_count>1
-  const last=data.last_success===undefined?data.last_scan:data.last_success
+  const last=data.saved===false || data.last_success===undefined?data.last_scan:data.last_success
   const verified=data.projects.filter(p=>p.complete).length
   const known=(kind:'shared'|'unassigned',bytes:number)=>{
     const entries=data.other.filter(r=>r.kind===kind)
@@ -127,7 +143,7 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
         <h1>项目空间监控</h1>
         <div className="row obs-refresh" data-sample-count={data.sample_count} data-batch-id={data.batch_id??undefined}>
           <span aria-live="polite">{last ?
-            <>上次刷新 <time dateTime={last}>{when(last)}</time></> : data.last_scan?'暂无成功记录':'尚未刷新'}
+            <>{data.saved===false?'上次保存 ':'上次刷新 '}<time dateTime={last}>{when(last)}</time></> : data.saved===false?'尚无已保存记录':data.last_scan?'暂无成功记录':'尚未刷新'}
             {verified<data.projects.length && <small>已核实 {verified}/{data.projects.length}</small>}
           </span>
           <button className="primary" disabled={busy} aria-busy={scanning} onClick={refresh}>
@@ -135,6 +151,8 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
           </button>
         </div>
       </header>
+      <MonitorStatus data={data}/>
+      {controls}
       {error && <ErrorNotice message={(data.last_scan?'页面保留上次读数。':'')+error}/>}
       {data.last_error && <ErrorNotice message={'上次扫描异常。'+data.last_error}/>}
       {notice && <div role="status" className="toast"><Check size={16}/>{notice}</div>}
@@ -172,7 +190,7 @@ function Dashboard({ data, error, refresh, scanning, assign, disconnect, busy }:
       </>}
     </main>
     {showScope && <Scope data={data} close={()=>setScope(false)} filter={()=>{setScope(false);filterTo('unknown')}}/>}
-    {id && !selected && <div className="toast">本次未发现此项目。<button onClick={()=>select(undefined)}>关闭</button></div>}
+    {id && !selected && <div className="toast">{needDetail ? item?.error || "正在读取项目详情…" : "本次未发现此项目。"}<button onClick={()=>select(undefined)}>关闭</button></div>}
     {selected && <ProjectInspector key={selected.id} project={selected} data={data} scanning={scanning} close={()=>select(undefined)} select={select}
       assign={async bytes=>{await assign(selected.id,bytes);setNotice('已更新项目预警预算')}}/>}
   </div>
@@ -183,12 +201,18 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
   const [loading,setLoading]=useState(false)
   const [error,report]=useState('')
   const [pending,setPending]=useState<'monitor/scan'|'monitor/budget'|null>(null)
+  const [damaged,setDamaged]=useState(false)
+  const [batch,setBatch]=useState('')
+  const [cancelling,setCancelling]=useState(false)
   const active=useRef('')
+  const currentRequest=useRef('')
   const sequence=useRef(0)
 
   const disconnect=useCallback(()=>{
     sequence.current++
     active.current=''
+    currentRequest.current=''
+    setDamaged(false);setBatch('');setCancelling(false)
     display(undefined)
     setPending(null);setLoading(false);report('')
   },[])
@@ -202,11 +226,16 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
         throw new ApiError(200,'FORMAT','监控响应不完整。')
       }
       active.current=token
+      setDamaged(false)
       display(visibleSnapshot(next))
       report('')
     } catch(e) {
       if(tag!==sequence.current) return
       if(e instanceof ApiError && (e.status===401 || e.status===403)) disconnect()
+      if(e instanceof ApiError && e.code==='recovery_required') {
+        active.current=token
+        setDamaged(true)
+      }
       report(describe(e))
     } finally {
       if(tag===sequence.current) setLoading(false)
@@ -225,18 +254,58 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
     }
   },[initial,readSnapshot,disconnect])
 
+  const detail=useCallback(async(id:string,n:number)=>{
+    const params=new URLSearchParams({project_id:id,latest_id:String(n)})
+    const reply=await request<Watched>(active.current,'monitor/detail?'+params)
+    if(reply.id!==id || reply.latest_id!==n) throw new ApiError(409,'STALE','记录已更新，请重读后查看。')
+    return reply
+  },[])
+
+  async function recover(){
+    if(!active.current || loading || pending || !damaged) return
+    if(!window.confirm('确认修复本机监控记录？将保留原件，并在副本上核验最后一次提交。')) return
+    const session=sequence.current
+    setLoading(true)
+    try {
+      await request(active.current,'monitor/recover',{confirm:true})
+      if(session===sequence.current) await readSnapshot(active.current,session)
+    } catch(e) {
+      if(session===sequence.current)report(describe(e))
+    } finally { if(session===sequence.current)setLoading(false) }
+  }
+  async function cancel(){
+    if(!active.current || !batch || cancelling) return
+    const session=sequence.current
+    setCancelling(true)
+    try {
+      await request(active.current,'monitor/cancel?request_id='+batch,{})
+    } catch(e) {
+      if(session===sequence.current && currentRequest.current===batch) {
+        setCancelling(false)
+        report(describe(e))
+      }
+    }
+  }
   async function mutate(op:'monitor/scan'|'monitor/budget',body:object) {
     const token=active.current
     const session=sequence.current
-    if(!token || pending)return
+    if(!token || pending || loading || damaged || data?.scanning)
+      throw new ApiError(409,'BUSY','请先核对主机状态。')
+    if(op==='monitor/budget' && data?.saved===false)
+      throw new ApiError(409,'UNSAVED','本次未保存，请重读记录后调整预算。')
     setPending(op)
     report('')
     try {
-      if(op==='monitor/scan' && data?.batch_id) {
+      if(op==='monitor/scan' && data && (data.batch_id || data.latest_id!=null)) {
         const id=crypto.randomUUID()
+        const params=new URLSearchParams({snapshot:'true',request_id:id})
+        if(data.latest_id!=null)params.set('base_id',String(data.latest_id))
+        currentRequest.current=id
+        setBatch(id)
+        setCancelling(false)
         let next:Snapshot|undefined
         try {
-          const response=await request<{snapshot?:Snapshot}>(token,op+'?snapshot=true&request_id='+id,body)
+          const response=await request<{snapshot?:Snapshot}>(token,op+'?'+params,body)
           next=response.snapshot
         } catch(e) {
           if(sequence.current!==session || !(e instanceof ApiError) || e.code!=='NETWORK')throw e
@@ -255,11 +324,44 @@ export function PassiveMonitor({ initial, Login }: {initial:string; Login: Compo
     } catch(e) {
       if(sequence.current!==session) return
       if(e instanceof ApiError && (e.status===401 || e.status===403)){disconnect();report(describe(e))}
-      else throw e
-    } finally { if(sequence.current===session)setPending(null) }
+      else {
+        if(e instanceof ApiError && e.code==='recovery_required')setDamaged(true)
+        throw e
+      }
+    } finally {
+      if(sequence.current===session) {
+        currentRequest.current=''
+        setPending(null)
+        setBatch('')
+        setCancelling(false)
+      }
+    }
   }
+  const read=()=>void readSnapshot(active.current)
+  const repair=damaged && <button disabled={loading || !!pending} className="primary" onClick={recover}>修复监控记录</button>
+  if(!data && damaged) return <main className="obs obs-limit obs-content">
+    <h1>监控记录需要核验</h1>
+    <p>请保留数据库和配套日志。修复不会扫描工程目录。</p>
+    <ErrorNotice message={error}/>
+    <div className="obs-progress">
+      <button className="secondary" disabled={loading} onClick={read}>重试读取</button>
+      {repair}
+      <button onClick={disconnect}>断开连接</button>
+    </div>
+  </main>
   if(!data) return <Login connect={readSnapshot} message={error} loading={loading} monitor/>
-  return <Dashboard data={data} scanning={pending==='monitor/scan'} error={error} busy={!!pending} disconnect={disconnect}
+  const canCancel=batch && data.latest_id!=null
+  const controls=(canCancel || data.scanning || data.compact || error || damaged || data.saved===false) && (
+    <div className="obs-progress" role="status">
+      {canCancel && (cancelling?'已请求取消，正在等待扫描退出。':
+        <button className="secondary" onClick={cancel}>取消本次刷新</button>)}
+      {data.scanning && !canCancel && '主机正在刷新，可稍后重读状态。'}
+      {!pending && <button className="secondary" disabled={loading} onClick={read}>重读记录</button>}
+      {repair}
+    </div>
+  )
+  return <Dashboard data={data} scanning={pending==='monitor/scan'||data.scanning} error={error}
+    busy={!!pending || loading || damaged || data.scanning} disconnect={disconnect} controls={controls} detail={detail}
     refresh={()=>void mutate('monitor/scan',{}).catch(e=>report(describe(e)))}
     assign={(project_id,limit_bytes)=>mutate('monitor/budget',{project_id,limit_bytes})}/>
 }

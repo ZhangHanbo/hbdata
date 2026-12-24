@@ -15,6 +15,7 @@ type Sample = {at: string, bytes: number | null}
 export type Level = 'warning' | 'over' | 'normal' | 'unknown'
 
 export interface Watched {
+  latest_id?: number
   id: string
   name: string
   path: string
@@ -43,6 +44,14 @@ export interface Watched {
   roots: RootEntry[]
 }
 export interface Snapshot {
+  saved?: boolean
+  observed_at?: string | null
+  history_limit?: number
+  oldest_at?: string | null
+  evict_next?: number
+  evict_through?: string | null
+  latest_id?: number
+  compact?: boolean
   scanning: boolean
   progress: { done: number; total: number; label: string }
   last_error: string | null

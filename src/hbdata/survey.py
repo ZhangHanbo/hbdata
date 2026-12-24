@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from .catalog import Problem
+from .scan_limits import Budget, Counter, Exhausted, ScanLimits
+from .scan_work import meter_roots
 from .usage import Reading, allocation, measure, normalize, partitions
 
 
@@ -52,7 +54,8 @@ def aggregate(projects, rows, references, hardlinks):
     for item in index.values():
         item["used_bytes"] = (
             item["code_bytes"] + item["external_bytes"]
-            if any(
+            if item["complete"]
+            and any(
                 r["kind"] in ("project", "external") and r["bytes"] is not None for r in item["roots"]
             )
             else None
@@ -72,7 +75,9 @@ def overlapping(path, roots):
 
 
 class Survey:
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, limits=None):
+        self.limits = limits or ScanLimits.configured()
+        self.cancel_event = threading.Event()
         self.home = home
         self.cache: dict[str, Reading] = {}
         self.boundaries = {}
@@ -88,14 +93,29 @@ class Survey:
         started = time.monotonic()
         if self.index is not None:
             dirty = self.changed_paths
-        cancel = cancel or threading.Event()
+        cancel = cancel or self.cancel_event
+        budget = Budget(self.limits, cancel)
+        discovery = Counter(budget)
+        discovery.max_entries = self.limits.discovery_entries
+        discovery.check()
         if progress:
             progress(0, 0, "识别本地工程与数据目录")
-        inventory = discover(self.home)
-        projects = inventory["projects"]
-        associations = associate(self.home, projects)
-        rows, refs = normalize(projects, associations["roots"], self.home)
-        cuts = partitions(rows)
+        try:
+            inventory = discover(self.home, guard=discovery)
+            discovery.finish()
+            projects = inventory["projects"]
+            links = Counter(budget)
+            links.max_entries = self.limits.association_entries
+            associations = associate(self.home, projects, guard=links)
+            if sum(len(row["owners"]) for row in associations["roots"]) > self.limits.claims:
+                raise Exhausted("归属关联数量超限")
+            aliases = set()
+            rows, refs = normalize(projects, associations["roots"], self.home, links, aliases)
+            cuts = partitions(rows)
+            links.finish()
+        except Exhausted as exc:
+            # Without ownership boundaries no project total can be verified.
+            raise Problem("unavailable", str(exc), 409) from None
         warnings = list(inventory["warnings"]) + list(associations["warnings"])
         full = dirty is None or not self.cache
         changed = set(rows) if full else set()
@@ -142,7 +162,6 @@ class Survey:
             if not path.is_relative_to(self.home) or ".." in path.parts or path == self.home:
                 raise ValueError("无效的项目边界")
         self.rechecked = changed
-        readings = {p: self.cache[p] for p in rows if p not in changed}
 
         def tick(count, label):
             if progress:
@@ -150,49 +169,20 @@ class Survey:
 
         tick(0, "读取目录元数据")
         reader = measure
-        workers = 2
         if self.optimized:
             from .native import available, measure_fast
 
             if available():
                 reader = measure_fast
-                workers = min(4, os.cpu_count() or 1)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hbdata-usage") as pool:
-            tasks = {
-                pool.submit(reader, Path(path), cuts[path], cancel): path for path in sorted(changed)
-            }
-            for i, task in enumerate(as_completed(tasks), start=1):
-                if cancel.is_set():
-                    raise InterruptedError
-                path = tasks[task]
-                readings[path] = task.result()
-                if self.optimized and readings[path].problems & {
-                    "扫描期间发生变动",
-                    "扫描期间目录已被替换",
-                    "扫描期间根目录已被替换",
-                }:
-                    readings[path] = reader(Path(path), cuts[path], cancel)
-                tick(i, rows[path]["label"])
-            # A second name for a previously private file may emit only the
-            # destination event. Its former single-link owner has no inode index.
-            if not full and len(changed) < len(rows):
-                known = {(r.device, i) for r in self.cache.values() for i in r.links}
-                unknown_devices = {
-                    readings[p].device
-                    for p in changed
-                    for i in readings[p].links
-                    if (readings[p].device, i) not in known
-                }
-                verify = {p for p in rows.keys() - changed if readings[p].device in unknown_devices}
-                if verify:
-                    if self.index is not None:
-                        self.index.reason = "新增硬链接，已核查同卷的潜在归属"
-                    changed.update(verify)
-                    extra = {pool.submit(reader, Path(p), cuts[p], cancel): p for p in sorted(verify)}
-                    for task in as_completed(extra):
-                        readings[extra[task]] = task.result()
+        readings, verified = meter_roots(rows, changed, cuts, reader, budget, self.cache, tick)
         if cancel.is_set():
             raise InterruptedError
+        incomplete = associations.get("incomplete", ())
+        for path, row in rows.items():
+            if row["project_id"] in incomplete:
+                readings[path].problems.add("项目关联目录待核实")
+        if verified and self.index is not None:
+            self.index.reason = "新增硬链接，已核查同卷的潜在归属"
         conflict = False
         if self.index is not None:
             conflict = self.index.reconcile(rows, readings, cuts)
@@ -215,6 +205,7 @@ class Survey:
         self.active = set(rows)
         return {
             "projects": summaries,
+            "aliases": sorted(aliases),
             "other": other,
             "warnings": list(dict.fromkeys(warnings)),
             "scopes": inventory["scopes"],

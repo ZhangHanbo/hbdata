@@ -86,7 +86,7 @@ export function ProjectInspector({project:p,data,scanning,close,assign,select}:{
         </section>
         <section>
           <div className="obs-side"><h2><Settings2 size={17}/>监控预算</h2>
-            {!editing && <button disabled={busy||scanning} className="link" onClick={()=>edit(true)}>调整预算</button>}
+            {data.saved===false ? <small>重读记录后可调整预算</small> : !editing && <button disabled={busy||scanning} className="link" onClick={()=>edit(true)}>调整预算</button>}
           </div>
           <MonitorBudget project={p}/>
           <div className="obs-side obs-summary-line">
@@ -131,7 +131,7 @@ export function Scope({ data, close, filter }:{ data: Snapshot;close:()=>void;fi
           <h2>本机扫描</h2>
           <Facts items={[
             ['发现项目',number(data.projects.length)+' 个，其中 '+number(data.projects.filter(isDirect).length)+' 个直属 ~/projects'],
-            ['上次刷新',when(data.last_scan)+(data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 全量' : '')],
+            [(data.saved===false?'本次未保存':'上次刷新'),when(data.observed_at??data.last_scan)+(data.observed_at || data.last_scan ? data.sample_type==='incremental'?' · 增量':' · 全量' : '')],
             ['全量扫描',when(data.last_full_scan)],
             ['扫描耗时',data.duration_seconds==null?'—':Number(data.duration_seconds.toFixed(1))+' 秒'],
             ['更新方式','手动刷新'],

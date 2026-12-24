@@ -180,6 +180,13 @@ class Governance(Catalog):
         disk = shutil.disk_usage(self.root)
         floor = self.config()["floor_bytes"]
         reserved = self.sum_reserved()
+        # Include file data, catalog/metadata overhead and temporary allocations
+        # of other in-flight projects until the corresponding intent completes.
+        for item in self.rows(
+            "SELECT reserved_bytes, reply FROM intents WHERE status='pending' AND reply IS NOT NULL"
+        ):
+            peak = json.loads(item["reply"])["physical_bytes"]
+            reserved += max(0, peak - item["reserved_bytes"])
         return {
             "free_bytes": disk.free,
             "total_bytes": disk.total,
@@ -226,7 +233,11 @@ class Governance(Catalog):
         )
         return result
 
-    def admit(self, domain, amount, *, inflight=False, overhead=0):
+    def admit(self, domain, amount, *, inflight=False, overhead=0, physical_bytes=None):
+        # All domains reserve against one volume. Recheck under a short writer
+        # transaction; the caller must persist its reservation before commit.
+        self.begin_write()
+        physical = (amount if physical_bytes is None else physical_bytes) + overhead
         quota = self.budget(domain)
         ceiling = quota["limit_bytes"] * (110 if inflight and domain != "public" else 100) // 100
         remaining = max(0, ceiling - quota["used_bytes"] - quota["reserved_bytes"])
@@ -241,14 +252,15 @@ class Governance(Catalog):
         )
         free = self.disk()["available_bytes"]
         check(
-            amount + overhead <= free,
+            physical <= free,
             "全机需保留安全余量",
             "disk_floor",
             409,
             available_bytes=free,
-            required_bytes=amount + overhead,
-            shortfall_bytes=amount + overhead - free,
+            required_bytes=physical,
+            shortfall_bytes=physical - free,
         )
+        return physical
 
     def private_asset(self, project_id, version_id):
         return self.one(
@@ -326,6 +338,12 @@ class Governance(Catalog):
         decision = self.explain(project_id, version_id)
         check(decision["eligible"], decision["reason"], "protected", 409)
         self.verify_stored(self.private_asset(project_id, version_id))
+        return self._quarantine_verified(project_id, version_id)
+
+    def _quarantine_verified(self, project_id, version_id):
+        self.begin_write()
+        decision = self.explain(project_id, version_id)
+        check(decision["eligible"], decision["reason"], "protected", 409)
         self.sql(
             "UPDATE assets SET status='quarantined',quarantined_at=? WHERE version_id=?",
             utc(),
@@ -349,13 +367,13 @@ class Governance(Catalog):
     def sweep(self, project_id: str):
         cfg = self.effective(project_id)
         check(not cfg["paused"] and cfg["auto_quarantine"], "未启用自动隔离", "protected", 409)
-        return {
-            "items": [
-                self.quarantine(project_id, row["version_id"])
-                for row in self.plan(project_id)["items"]
-                if row["eligible"]
-            ]
-        }
+        targets = [r["version_id"] for r in self.plan(project_id)["items"] if r["eligible"]]
+        for key in targets:
+            self.verify_stored(self.private_asset(project_id, key))
+        self.begin_write()
+        cfg = self.effective(project_id)
+        check(not cfg["paused"] and cfg["auto_quarantine"], "未启用自动隔离", "protected", 409)
+        return {"items": [self._quarantine_verified(project_id, key) for key in targets]}
 
     def preserve(self, project_id: str, request_id: str):
         """Keep an unpublished operation invisible and charged. Never reuse its request ID."""

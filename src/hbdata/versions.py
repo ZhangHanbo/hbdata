@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
 from . import storage
-from .catalog import check, encode, sha, uid, utc
+from .catalog import Problem, check, encode, sha, uid, utc
 from .governance import LIFETIMES, Governance
 
 KINDS = LIFETIMES | {"dataset", "raw", "model", "result", "evidence"}
@@ -115,12 +116,28 @@ class Versions(Governance):
         if previous:
             return previous
         objects = {entry["sha256"]: entry["size"] for entry in manifest["files"]}
-        new = [
-            (domain, key, count)
-            for key, count in objects.items()
-            if not self.scalar("SELECT 1 FROM objects WHERE domain=? AND digest=?", domain, key)
-        ]
+        new, registered = [], {}
+        for key, count in objects.items():
+            prior = self.scalar("SELECT bytes FROM objects WHERE domain=? AND digest=?", domain, key)
+            if prior is None:
+                new.append((domain, key, count))
+            else:
+                check(count == prior, "已登记对象长度不一致，请先对账", "integrity", 409)
+                registered[key] = count
+        store = self.root / "objects" / domain / "sha256"
+        try:
+            storage.check_registered(store, registered)
+        except storage.StorageError as exc:
+            raise Problem("integrity", "已登记对象缺失或异常，请先对账", 409) from exc
+        # Reuse is conditional: ingest must refuse a missing registered object
+        # even if it disappears after this check and before publication.
+        creatable = {row[1] for row in new}
         additional = sum(row[2] for row in new)
+        # Charge the exact logical size, but reserve whole allocation units and
+        # metadata. Sparse input is streamed in full and may consume every block.
+        unit = max(4096, os.statvfs(self.root).f_frsize)
+        physical = sum(((objects[key] + unit - 1) // unit) * unit for key in creatable)
+        margin = overhead(manifest)
         if run_id:
             # Move the existing commitment into this intent atomically, without charging it twice.
             self.measure_job(self.job(project_id, run_id))
@@ -129,9 +146,18 @@ class Versions(Governance):
                 additional,
                 run_id,
             )
-        self.admit(domain, additional, overhead=overhead(manifest))
+        peak = self.admit(domain, additional, physical_bytes=physical, overhead=margin)
         version_id = uid("v")
-        self.intent(project_id, request_id, operation, fingerprint, domain, additional, version_id)
+        self.intent(
+            project_id,
+            request_id,
+            operation,
+            fingerprint,
+            domain,
+            additional,
+            version_id,
+            physical=peak,
+        )
         obj = {
             "version_id": version_id,
             "project_id": project_id,
@@ -145,14 +171,15 @@ class Versions(Governance):
             "pinned": False,
             "origin": origin,
         }
-        storage.ingest(source, self.store_path(obj), manifest)
+        storage.ingest(source, store, manifest, creatable)
         self.atomic_manifest(self.root / "manifests" / version_id, manifest)
+        manifest_json = encode(manifest)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.executemany("INSERT INTO objects VALUES(?,?,?)", new)
         self.sql(
             f"INSERT INTO assets ({ASSET_INFO},manifest,last_use) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             *(obj[k] for k in ASSET_INFO.split(",")),
-            encode(manifest),
+            manifest_json,
             time.time(),
         )
         self.audit(
@@ -196,14 +223,23 @@ class Versions(Governance):
             "available_bytes"
         ] >= obj["bytes"] + overhead(manifest)
         amount = obj["bytes"] if allow else 0
-        self.admit(project_id, amount, overhead=overhead(manifest))
+        peak = self.admit(project_id, amount, overhead=overhead(manifest))
         path = self.root / "views" / uid("view")
-        self.intent(project_id, request_id, op, fp, project_id, amount, str(path))
+        self.intent(project_id, request_id, op, fp, project_id, amount, str(path), physical=peak)
+        clones = {}
         copied = storage.materialize(
-            self.store_path(obj), manifest, path, writable=writable, allow_fallback=allow
+            self.store_path(obj),
+            manifest,
+            path,
+            writable=writable,
+            allow_fallback=allow,
+            originals=clones,
         )
+        original_files = encode(clones)
         self.db.execute("BEGIN IMMEDIATE")
         self.touch(obj)
+        if clones:
+            self.sql("INSERT INTO view_clones VALUES(?,?)", str(path), original_files)
         self.sql("INSERT INTO views VALUES (?,?,?,?)", project_id, version_id, str(path), copied)
         return self.complete(
             project_id,
@@ -217,18 +253,16 @@ class Versions(Governance):
         )
 
     def measure_views(self, project_id: str):
-        # Direct writers can bypass the SDK. Charge each changed file conservatively.
-        views = self.rows(
-            """SELECT v.path, v.bytes as minimum, a.manifest FROM views v JOIN assets a
-                        ON v.version_id=a.version_id WHERE v.project_id=?""",
-            project_id,
-        )
-        for view in views:
-            base = json.loads(view["manifest"])
-            before = {e["path"]: e["sha256"] for e in base["files"]}
-            now = storage.scan(Path(view["path"]))
-            changed = sum(e["size"] for e in now["files"] if e["sha256"] != before.get(e["path"]))
-            self.sql(
-                "UPDATE views SET bytes=? WHERE path=?", max(view["minimum"], changed), view["path"]
-            )
+        # Do not hold a cursor (read lock) or a write transaction over filesystem I/O.
+        # A missing provenance record means the entire tree is billable.
+        paths = self.rows("SELECT path FROM views WHERE project_id=?", project_id)
+        updates = []
+        for view in paths:
+            path = Path(view["path"])
+            check(path.parent == self.root / "views", "副本路径不属于项目存储", "unsafe_path", 409)
+            originals = self.scalar("SELECT original_files FROM view_clones WHERE path=?", str(path))
+            charged = storage.view_bytes(path, json.loads(originals) if originals else {})
+            updates.append((charged, str(path)))
+        if updates:
+            self.db.executemany("UPDATE views SET bytes=? WHERE path=?", updates)
         return self.budget(project_id)

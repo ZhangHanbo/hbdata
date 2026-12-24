@@ -1,4 +1,4 @@
-"""Append-only passive measurements. No HBData managed-store configuration is used."""
+"""Bounded passive measurements. No HBData managed-store configuration is used."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
+from . import history_queue as fifo
+from . import history_safety as safety
 from .catalog import MAX_BYTES, GiB, Problem, check, encode, sha
-from .scan_index import SCHEMA as INDEX_SCHEMA
+from .history_queue import iso
+
+INLINE_LIMIT = 12 * 1024**2
 
 DAY = 86400
 SCHEMA = (
@@ -21,6 +24,7 @@ PRAGMA journal_mode=PERSIST;
 PRAGMA synchronous=FULL;
 PRAGMA trusted_schema=OFF;
 PRAGMA temp_store=MEMORY;
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS samples(
  id INTEGER PRIMARY KEY, observed REAL NOT NULL, mode TEXT NOT NULL, free INTEGER NOT NULL,
  project_count INTEGER NOT NULL, metadata TEXT NOT NULL);
@@ -36,14 +40,9 @@ CREATE TABLE IF NOT EXISTS changes(
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sample_time ON samples(observed);
 """
-    + INDEX_SCHEMA
+    + fifo.SCHEMA
+    + """CREATE TABLE IF NOT EXISTS hb_roots(path TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID; COMMIT;"""
 )
-
-
-def iso(when):
-    if when is None:
-        return None
-    return datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds")
 
 
 def suggested_limit(used):
@@ -133,13 +132,8 @@ def trends(values, interval):
 class History:
     def __init__(self, folder: Path, *, readonly=False):
         self.lock = threading.RLock()
-        self.path = folder / "observations.sqlite"
-        for path in (self.path, folder / "observations.sqlite-journal"):
-            check(
-                not path.is_symlink()
-                and (not path.exists() or path.is_file() and path.stat().st_nlink == 1),
-                "监控记录目录不安全",
-            )
+        self.path = folder / safety.DB
+        safety.preflight(folder)
         self.cached = None
         if readonly:
             if not self.path.exists():
@@ -150,21 +144,59 @@ class History:
             self.db.row_factory = sqlite3.Row
             self.db.executescript("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;")
             return
+        capacity = safety.capacity(folder)
+        check(capacity > 0, "监控库或磁盘空间不足", "space", 507)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         os.chmod(self.path, 0o600)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
-            self.db.execute("PRAGMA user_version=1")
-        journal = folder / "observations.sqlite-journal"
-        if journal.exists():
-            os.chmod(journal, 0o600)
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        try:
+            self.db.execute(f"PRAGMA max_page_count={max(1, capacity // page_size)}")
+            # Existing independent tables remain readable if schema setup is interrupted.
+            self.db.executescript(SCHEMA)
+            if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                self.db.execute("PRAGMA user_version=1")
+            journal = folder / safety.JOURNAL
+            if journal.exists():
+                os.chmod(journal, 0o600)
+        except BaseException:
+            self.db.close()
+            raise
+
+    @classmethod
+    def preview(cls, previous):
+        """Seed only the latest project state, never the index or a history archive."""
+        obj = cls.__new__(cls)
+        obj.lock = threading.RLock()
+        obj.cached = None
+        obj.db = sqlite3.connect(":memory:")
+        obj.db.row_factory = sqlite3.Row
+        obj.db.executescript(SCHEMA)
+        source = previous.db
+        with obj.db:
+            obj.db.executemany(
+                "INSERT INTO samples VALUES(?,?,?,?,?,?)",
+                source.execute("SELECT * FROM samples ORDER BY id DESC LIMIT 1"),
+            )
+            obj.db.executemany(
+                "INSERT INTO projects VALUES(?,?,?,?,?,?,?)", source.execute("SELECT * FROM projects")
+            )
+            if fifo.exists(source, "hb_seen"):
+                obj.db.executemany(
+                    "INSERT INTO hb_seen VALUES(?,?,?)", source.execute("SELECT * FROM hb_seen")
+                )
+            obj.db.executemany(
+                """INSERT OR IGNORE INTO hb_seen VALUES(?,?,?)""",
+                source.execute("""SELECT p.id,s.observed,(SELECT used FROM points WHERE project=p.id AND used IS NOT NULL
+                  ORDER BY sample DESC LIMIT 1) FROM projects p JOIN samples s ON s.id=p.last_sample"""),
+            )
+        return obj
 
     def close(self):
         with self.lock:
             self.db.close()
 
-    def record(self, report, free_bytes, observed=None, *, index=None):
+    def record(self, report, free_bytes, observed=None, *, index=None, cancel=None):
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             stamp = time.time() if observed is None else observed
@@ -178,7 +210,7 @@ class History:
             meta = {
                 k: v
                 for k, v in report.items()
-                if k not in ("projects", "other", "observed", "measured_projects")
+                if k not in ("projects", "other", "observed", "measured_projects", "aliases")
             }
             meta["data_roots"] = sorted(
                 {
@@ -196,11 +228,18 @@ class History:
             ).lastrowid
             if index is not None:
                 index.commit(self.db, sample)
+            if meta.get("batch_id"):
                 self.db.execute("INSERT INTO hb_requests VALUES(?,?)", (meta["batch_id"], sample))
+            self.db.execute("""INSERT OR IGNORE INTO hb_seen
+                SELECT p.id,s.observed,(SELECT used FROM points WHERE project=p.id AND used IS NOT NULL
+                  ORDER BY sample DESC LIMIT 1)
+                FROM projects p JOIN samples s ON p.last_sample=s.id
+                WHERE NOT EXISTS (SELECT 1 FROM hb_seen h WHERE h.project=p.id)""")
             seen = set()
             good = 0
             current_paths = {r["path"] for p in current for r in p["roots"] if r["kind"] != "reference"}
             current_paths.update(r["path"] for r in report["other"])
+            current_paths.update(report.get("aliases", ()))
             for info in current:
                 pid = info["id"]
                 seen.add(pid)
@@ -221,7 +260,14 @@ class History:
                                 }
                             )
                             info["complete"] = False
+                if not info["complete"]:
+                    info["used_bytes"] = None
                 body = encode(info)
+                self.db.execute(
+                    """INSERT INTO hb_seen VALUES (?,?,?) ON CONFLICT(project)
+                    DO UPDATE SET seen=excluded.seen,amount=COALESCE(excluded.amount,hb_seen.amount)""",
+                    (pid, stamp, info["used_bytes"]),
+                )
                 if info["complete"] and info["used_bytes"] is not None:
                     good += 1
                     limit = (prev["custom_limit"] or prev["initial_limit"]) if prev else None
@@ -229,8 +275,7 @@ class History:
                     self.db.execute(
                         """INSERT INTO hb_valid VALUES(?,?,?,?) ON CONFLICT(project)
                                 DO UPDATE SET body=excluded.body,verified=excluded.verified,
-                                level=excluded.level WHERE hb_valid.body!=excluded.body
-                                OR hb_valid.level!=excluded.level""",
+                                level=excluded.level""",
                         (pid, body, stamp, level),
                     )
                 # A cached directory must not become a new observation when a different project writes.
@@ -260,8 +305,8 @@ class History:
                 self.db.execute(
                     "INSERT INTO points VALUES(?,?,?,?)", (pid, sample, value, signature(info))
                 )
-            if index is not None:
-                check(good or not previous, "所有项目均无法核实，保留上次结果", "unavailable", 409)
+            if index is not None or "batch_id" in report:
+                check(good, "所有项目均无法核实，保留上次结果", "unavailable", 409)
             for pid in previous.keys() - seen:
                 if previous[pid]["last_sample"] < sample - 1 and _reclassified(
                     json.loads(previous[pid]["body"])["path"], meta["data_roots"]
@@ -274,6 +319,9 @@ class History:
                                 DO UPDATE SET body=excluded.body""",
                 (encode(report["other"]),),
             )
+            fifo.rotate(self.db)
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
             self.cached = None
 
     def budget(self, project_id, limit_bytes):
@@ -295,10 +343,12 @@ class History:
             )
             self.cached = None
 
-    def snapshot(self, interval):
+    def snapshot(self, interval, *, project_id=None):
         with self.lock:
-            if self.cached is not None:
+            if self.cached is not None and project_id is None:
                 return self.cached
+            queue = fifo.preview(self.db)
+            extra = dict(**queue, saved=True, compact=False, observed_at=None)
             last = self.db.execute("SELECT * FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             if last is None:
                 return {
@@ -307,7 +357,7 @@ class History:
                     "warnings": [],
                     "scopes": [],
                     "excluded": [],
-                    "sample_count": 0,
+                    **extra,
                     "batch_id": "empty",
                     "verified_count": 0,
                     "pending_count": 0,
@@ -325,7 +375,11 @@ class History:
             first_id = self.db.execute(
                 "SELECT MIN(id) FROM samples WHERE observed>=?", (start,)
             ).fetchone()[0]
+            # Keep the very first read of a long, pre-FIFO database bounded too.
+            first_id = max(first_id, last["id"] - queue["history_limit"] + 1)
             all_projects = []
+            remaining = INLINE_LIMIT
+            compact = False
             result = json.loads(last["metadata"])
             data_roots = result.pop("data_roots", ())
             valid_table = self.db.execute(
@@ -341,12 +395,23 @@ class History:
                     "SELECT id,observed FROM samples WHERE id IN (SELECT DISTINCT last_sample FROM projects)"
                 )
             }
-            for rec in self.db.execute("SELECT * FROM projects"):
+            anchors = (
+                {row["project"]: row for row in self.db.execute("SELECT * FROM hb_seen")}
+                if fifo.exists(self.db, "hb_seen")
+                else {}
+            )
+            rows = (
+                self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,))
+                if project_id
+                else self.db.execute("SELECT * FROM projects")
+            )
+            for rec in rows:
                 pid = rec["id"]
                 item = json.loads(rec["body"])
                 if rec["last_sample"] != last["id"] and _reclassified(item["path"], data_roots):
                     continue
-                last_seen = observed[rec["last_sample"]]
+                anchor = anchors.get(pid)
+                last_seen = observed.get(rec["last_sample"], anchor["seen"] if anchor else None)
                 if rec["last_sample"] != last["id"]:
                     item.update(complete=False, used_bytes=None, code_bytes=0, external_bytes=0)
                     for r in item["roots"]:
@@ -395,12 +460,23 @@ class History:
                                               ORDER BY sample DESC LIMIT 1""",
                         (pid,),
                     ).fetchone()
-                    if legacy:
+                    if anchor:
+                        last_amount = anchor["amount"]
+                    elif legacy:
                         last_amount = legacy[0]
-                    if saved and last_amount == json.loads(saved["body"])["used_bytes"]:
-                        last_level = saved["level"]
+                    elif saved:
+                        last_amount = json.loads(saved["body"])["used_bytes"]
+                    last_level = _level(last_amount, limit)
                 if verified is not None:
                     last_success = max(last_success or 0, verified)
+                remaining -= len(rec["body"].encode()) + len(trend["history"]) * 100 + 1024
+                if remaining < 0 and not project_id:
+                    if not compact:
+                        compact = True
+                        for row in all_projects:
+                            row.update(roots=[], history=[])
+                    item["roots"] = []
+                    trend["history"] = []
                 all_projects.append(
                     {
                         **item,
@@ -429,6 +505,10 @@ class History:
                         "pending_reason": issue,
                     }
                 )
+            if project_id:
+                if not all_projects:
+                    raise Problem("not_found", "找不到项目", 404)
+                return dict(**all_projects[0], latest_id=last["id"])
             other = json.loads(
                 self.db.execute("SELECT body FROM state WHERE key='other'").fetchone()[0]
             )
@@ -436,8 +516,11 @@ class History:
                 if not root["complete"]:
                     root["bytes"] = None
             full = self.db.execute("SELECT MAX(observed) FROM samples WHERE mode='full'").fetchone()[0]
+            if full is None:
+                prior_full = self.db.execute("SELECT body FROM state WHERE key='last_full'").fetchone()
+                full = float(prior_full[0]) if prior_full else None
             volume = self.db.execute(
-                "SELECT observed,free FROM samples WHERE observed>=? ORDER BY id", (start,)
+                "SELECT observed,free FROM samples WHERE id>=? ORDER BY id", (first_id,)
             )
             self.cached = {
                 **result,
@@ -446,7 +529,9 @@ class History:
                 "verified_count": sum(p["complete"] for p in all_projects),
                 "pending_count": sum(not p["complete"] for p in all_projects),
                 "last_full_scan": iso(full),
-                "sample_count": self.db.execute("SELECT COUNT(*) FROM samples").fetchone()[0],
+                **extra,
+                "observed_at": iso(last["observed"]),
+                "compact": compact,
                 "projects": sorted(all_projects, key=lambda p: -(p["used_bytes"] or 0)),
                 "other": other,
                 "volume_history": [

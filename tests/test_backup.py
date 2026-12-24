@@ -10,16 +10,24 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
+
 from hbdata.backup import RecoveryError, backup, restore
 from hbdata.jobs import Jobs
 from hbdata.storage import StorageError, scan
 
 
 class OfflineTests(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _volume(self, managed_volume):
+        self.register_volume = managed_volume
+
     def setUp(self):
         lab = Path(__file__).resolve().parents[1] / ".lab"
         self.assertFalse(lab.is_symlink())
         self.root = lab / f"offline-{uuid4().hex}"
+        if hasattr(self, "register_volume"):
+            self.register_volume(self.root)
         self.root.mkdir(mode=0o700, parents=True)
         self.source = self.root / "source"
         self.snapshot = self.root / "backup"

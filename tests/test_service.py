@@ -21,8 +21,11 @@ def new_root():
 
 
 class Demo:
-    def __init__(self):
-        self.path = new_root()
+    def __init__(self, managed_volume):
+        self.workspace = new_root()
+        managed_volume(self.workspace)
+        self.workspace.mkdir(mode=0o700)
+        self.path = self.workspace / "source"
         self.engine = Engine(self.path)
         self.p = self.admin("projects.register", project_id="a")
         self.token = self.p["token"]
@@ -50,8 +53,8 @@ class Demo:
 
 
 @pytest.fixture
-def d():
-    fixture = Demo()
+def d(managed_volume):
+    fixture = Demo(managed_volume)
     try:
         yield fixture
     finally:
@@ -340,9 +343,9 @@ def test_preserve_interrupted_and_backup(d, monkeypatch):
     with failure("interrupted"):
         d.put("retry")
     d.engine.close()
-    snap = new_root()
+    snap = d.workspace / "snap"
     receipt = backup(d.path, snap)
-    dest = new_root()
+    dest = d.workspace / "restored"
     restore(snap, dest, receipt["sha256"])
     d.engine = Engine(dest)
     assert d.call("budget.status")["used_bytes"] == 5

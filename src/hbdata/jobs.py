@@ -69,10 +69,10 @@ class Jobs(Versions):
             >= reserve_bytes + fallback + sum(map(overhead, manifests)) + 16384
         )
         amount = reserve_bytes + (fallback if allow else 0)
-        self.admit(project_id, amount, overhead=sum(map(overhead, manifests)) + 16384)
+        peak = self.admit(project_id, amount, overhead=sum(map(overhead, manifests)) + 16384)
         rid = uid("run")
         path = self.root / "runs" / rid
-        self.intent(project_id, request_id, op, fingerprint, project_id, amount, rid)
+        self.intent(project_id, request_id, op, fingerprint, project_id, amount, rid, physical=peak)
         path.mkdir(mode=0o700)
         for name in ("inputs", "output", "work"):
             (path / name).mkdir(mode=0o700)
@@ -164,12 +164,22 @@ class Jobs(Versions):
             )
             check(
                 not self.scalar(
-                    "SELECT 1 FROM handoffs WHERE run_id=? AND status NOT IN ('received','failed')", rid
+                    "SELECT 1 FROM handoffs WHERE run_id=? AND status NOT IN ('received','failed','preserved')",
+                    rid,
                 ),
                 "远程交接尚未完成",
                 "protected",
                 409,
             )
+            if status == "succeeded":
+                check(
+                    not self.scalar(
+                        "SELECT 1 FROM handoffs WHERE run_id=? AND status='preserved'", rid
+                    ),
+                    "未核实的回传不能标为成功",
+                    "protected",
+                    409,
+                )
             self.measure_job(row)
             self.sql("UPDATE runs SET reserved_bytes=0 WHERE run_id=?", rid)
         self.sql("UPDATE runs SET status=? WHERE run_id=?", status, rid)
@@ -182,26 +192,76 @@ class Jobs(Versions):
         if status == "running":
             row = self.job(project_id, run_id)
             check(row["status"] == "unknown", "仅失联任务可恢复运行", "conflict", 409)
+            self.measure_job(row)
             self.sql("UPDATE runs SET status='running' WHERE run_id=?", run_id)
-            return self.heartbeat(project_id, run_id)
+            return self.job(project_id, run_id)
         return self.end(project_id, run_id, status, reconcile=True)
 
-    def stage(self, project_id: str, run_id: str, name: str, kind: str = "result"):
-        self.job(project_id, run_id, running=True)
+    def pending(self, project_id: str, run_id: str):
+        self.job(project_id, run_id)
+        return {
+            "items": self.rows(
+                "SELECT * FROM stages WHERE project_id=? AND run_id=? AND status='pending' ORDER BY rowid",
+                project_id,
+                run_id,
+            )
+        }
+
+    def stage(
+        self,
+        project_id: str,
+        run_id: str,
+        name: str,
+        kind: str = "result",
+        request_id: str | None = None,
+    ):
         check(kind in KINDS, "不支持的数据类别")
         label(name)
+        op = "outputs.stage"
+        fp = sha(encode([run_id, name, kind]))
+        if request_id is not None:
+            prior = self.previous(project_id, request_id, op, fp)
+            if prior:
+                return prior
+        self.job(project_id, run_id, running=True)
         tree = storage.scan(self.root / "runs" / run_id / "output")
-        stage_id = uid("stage")
-        self.sql(
-            "INSERT INTO stages VALUES(?,?,?,?,?,?,'pending',NULL)",
-            stage_id,
+        # Legacy callers have no request key. A second identical pending
+        # manifest represents the same frozen output, never another obligation.
+        self.begin_write()
+        stage_id = self.scalar(
+            """SELECT stage_id FROM stages WHERE project_id=? AND run_id=?
+              AND name=? AND kind=? AND digest=? AND status='pending' ORDER BY rowid LIMIT 1""",
             project_id,
             run_id,
             name,
             kind,
             tree["digest"],
         )
-        return {"stage_id": stage_id, "digest": tree["digest"], "bytes": tree["bytes"]}
+        if not stage_id:
+            stage_id = uid("stage")
+            self.sql(
+                "INSERT INTO stages VALUES(?,?,?,?,?,?,'pending',NULL)",
+                stage_id,
+                project_id,
+                run_id,
+                name,
+                kind,
+                tree["digest"],
+            )
+        receipt = {"stage_id": stage_id, "digest": tree["digest"], "bytes": tree["bytes"]}
+        if request_id is not None:
+            self.sql(
+                "INSERT INTO intents VALUES(?,?,?,?,'committed',?,0,?,?,?)",
+                project_id,
+                request_id,
+                op,
+                fp,
+                project_id,
+                stage_id,
+                encode(receipt),
+                utc(),
+            )
+        return receipt
 
     def commit(self, project_id: str, stage_id: str, request_id: str):
         row = self.one("SELECT * FROM stages WHERE project_id=? AND stage_id=?", project_id, stage_id)
@@ -273,6 +333,21 @@ class Jobs(Versions):
                 utc(),
             )
         return {**self.handoff(project_id, hid), "inputs": json.loads(row["input_ids"])}
+
+    def preserve_handoff(self, project_id: str, handoff_id: str, reason: str):
+        """Seal a lost delivery without changing the original receipt."""
+        check(0 < len(reason.strip()) <= 512, "请说明核实依据")
+        row = self.handoff(project_id, handoff_id)
+        if row["status"] == "preserved":
+            return row
+        check(row["status"] in TRANSITIONS, "交接已结算", "conflict", 409)
+        self.sql("UPDATE handoffs SET status='preserved' WHERE handoff_id=?", handoff_id)
+        self.audit(
+            "handoffs.sealed",
+            project_id,
+            encode({"handoff_id": handoff_id, "reason": reason, "prior": row["status"]}),
+        )
+        return self.handoff(project_id, handoff_id)
 
     def record(self, project_id: str, handoff_id: str, status: str, receipt: str = ""):
         obj = self.handoff(project_id, handoff_id)

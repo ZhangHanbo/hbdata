@@ -33,21 +33,23 @@ struct totals {
     size_t count;
     size_t capacity;
     struct link_usage *links;
+    uint64_t link_change_ns;
 };
 
 struct scan {
     struct totals *out;
     dev_t device;
-    const char *const *cuts;
+    const uint64_t *cuts;
     size_t cut_count;
-    char *relative;
-    size_t max_length;
+    size_t link_limit;
+    size_t billed_links;
+    size_t billed_ticks;
     uint64_t ticks;
     struct helper *helper;
-    int (*cancelled)(void);
+    int (*poll)(size_t, size_t);
 };
 
-enum status { OK, RETRY, CANCELLED };
+enum status { OK, RETRY, CANCELLED, LIMIT };
 
 void hb_free(struct totals *out)
 {
@@ -57,25 +59,8 @@ void hb_free(struct totals *out)
 
 static int compare(const void *key, const void *element)
 {
-    return strcmp(key, *(const char *const *)element);
-}
-
-/* Only materialize relative paths that could match an independent child. */
-static int excluded(struct scan *s, size_t parent, const char *name, size_t *depth)
-{
-    if (!s->cut_count || parent > s->max_length) {
-        *depth = parent;
-        return 0;
-    }
-    size_t length = strlen(name);
-    size_t offset = parent + (parent != 0);
-    *depth = offset + length;
-    if (*depth > s->max_length)
-        return 0;
-    if (parent)
-        s->relative[parent] = '/';
-    memcpy(s->relative + offset, name, length + 1);
-    return bsearch(s->relative, s->cuts, s->cut_count, sizeof(*s->cuts), compare) != NULL;
+    uint64_t a = *(const uint64_t *)key, b = *(const uint64_t *)element;
+    return (a > b) - (a < b);
 }
 
 static int account(struct totals *out, uint64_t bytes)
@@ -86,12 +71,16 @@ static int account(struct totals *out, uint64_t bytes)
     return OK;
 }
 
-static int add_link(struct totals *out, uint64_t ino, uint64_t bytes)
+static int add_link(struct totals *out, uint64_t ino, uint64_t bytes, size_t limit)
 {
+    if (out->count >= limit)
+        return LIMIT;
     if (out->count == out->capacity) {
         if (out->capacity > (SIZE_MAX / sizeof(*out->links)) / 2)
             return RETRY;
         size_t cap = out->capacity ? 2 * out->capacity : 32;
+        if (cap > limit)
+            cap = limit;
         void *items = realloc(out->links, cap * sizeof(*out->links));
         if (!items)
             return RETRY;
@@ -102,7 +91,7 @@ static int add_link(struct totals *out, uint64_t ino, uint64_t bytes)
     return OK;
 }
 
-static int walk(struct scan *, int, unsigned, size_t);
+static int walk(struct scan *, int, unsigned);
 
 /*
  * A large root may use one additional reader. A single descriptor handoff
@@ -118,10 +107,11 @@ struct helper {
     int fd;
     int status;
     unsigned depth;
-    size_t prefix;
     struct totals out;
     struct scan scan;
 };
+
+static int checkpoint(struct scan *s, int flush);
 
 static void *runner(void *arg)
 {
@@ -132,9 +122,12 @@ static void *runner(void *arg)
             pthread_cond_wait(&h->ready, &h->lock);
         if (h->fd < 0)
             break;
-        /* fd remains occupied until walk finishes using scan.relative. */
+        /* Keep this slot occupied until the descriptor is consumed. */
         pthread_mutex_unlock(&h->lock);
-        int result = walk(&h->scan, h->fd, h->depth, h->prefix);
+        int result = walk(&h->scan, h->fd, h->depth);
+        int status = checkpoint(&h->scan, 1);
+        if (status != OK)
+            result = status;
         pthread_mutex_lock(&h->lock);
         h->fd = -1;
         h->status = result;
@@ -150,9 +143,8 @@ static int start(struct helper *h, struct scan *s)
     h->scan = *s;
     h->scan.helper = NULL;
     h->scan.out = &h->out;
-    h->scan.relative = s->cut_count ? malloc(s->max_length + 1) : NULL;
-    if (s->cut_count && !h->scan.relative)
-        return 0;
+    h->scan.ticks = 0;
+    h->scan.billed_links = h->scan.billed_ticks = 0;
     if (pthread_mutex_init(&h->lock, NULL) == 0) {
         if (pthread_cond_init(&h->ready, NULL) == 0) {
             if (pthread_create(&h->thread, NULL, runner, h) == 0) {
@@ -163,11 +155,10 @@ static int start(struct helper *h, struct scan *s)
         }
         pthread_mutex_destroy(&h->lock);
     }
-    free(h->scan.relative);
     return 0;
 }
 
-static int handoff(struct scan *s, int child, unsigned depth, size_t prefix)
+static int handoff(struct scan *s, int child, unsigned depth)
 {
     struct helper *h = s->helper;
     if (!h || s->ticks < 1024)
@@ -182,9 +173,6 @@ static int handoff(struct scan *s, int child, unsigned depth, size_t prefix)
     if (submit) {
         h->fd = child;
         h->depth = depth;
-        h->prefix = prefix;
-        if (s->cut_count && prefix <= s->max_length)
-            memcpy(h->scan.relative, s->relative, prefix + 1);
         pthread_cond_signal(&h->ready);
     }
     pthread_mutex_unlock(&h->lock);
@@ -200,14 +188,15 @@ static int finish(struct helper *h, struct totals *out)
     pthread_join(h->thread, NULL);
     pthread_cond_destroy(&h->ready);
     pthread_mutex_destroy(&h->lock);
-    free(h->scan.relative);
     int result = h->status;
     if (result == OK) {
         result = account(out, h->out.allocated);
         out->files += h->out.files;
+        if (h->out.link_change_ns > out->link_change_ns)
+            out->link_change_ns = h->out.link_change_ns;
         for (size_t i = 0; i < h->out.count && result == OK; i++) {
             struct link_usage item = h->out.links[i];
-            result = add_link(out, item.inode, item.bytes);
+            result = add_link(out, item.inode, item.bytes, h->scan.link_limit);
         }
     }
     hb_free(&h->out);
@@ -215,7 +204,7 @@ static int finish(struct helper *h, struct totals *out)
 }
 
 /* This path is used for every Linux entry and for non-regular Apple entries. */
-static int visit(struct scan *s, int fd, const char *name, unsigned depth, size_t prefix)
+static int visit(struct scan *s, int fd, const char *name, unsigned depth)
 {
     struct stat st;
     if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
@@ -223,8 +212,8 @@ static int visit(struct scan *s, int fd, const char *name, unsigned depth, size_
         return RETRY;
     uint64_t bytes = (uint64_t)st.st_blocks * 512;
     if (S_ISDIR(st.st_mode)) {
-        size_t length;
-        if (excluded(s, prefix, name, &length))
+        uint64_t inode = st.st_ino;
+        if (s->cut_count && bsearch(&inode, s->cuts, s->cut_count, sizeof(*s->cuts), compare))
             return OK;
 #ifdef __APPLE__
         if (st.st_flags & SF_DATALESS)
@@ -242,21 +231,38 @@ static int visit(struct scan *s, int fd, const char *name, unsigned depth, size_
             close(child);
             return RETRY;
         }
-        if (handoff(s, child, depth + 1, length))
+        if (handoff(s, child, depth + 1))
             return OK;
-        return walk(s, child, depth + 1, length);
+        return walk(s, child, depth + 1);
     }
     if (S_ISREG(st.st_mode)) {
         ++s->out->files;
-        if (st.st_nlink > 1)
-            return add_link(s->out, st.st_ino, bytes);
+        if (st.st_nlink > 1) {
+#ifdef __APPLE__
+            struct timespec ctime = st.st_ctimespec;
+#else
+            struct timespec ctime = st.st_ctim;
+#endif
+            uint64_t changed = (uint64_t)ctime.tv_sec * 1000000000ULL + ctime.tv_nsec;
+            if (changed > s->out->link_change_ns)
+                s->out->link_change_ns = changed;
+            return add_link(s->out, st.st_ino, bytes, s->link_limit);
+        }
     }
     return account(s->out, bytes);
 }
 
-static int stopped(struct scan *s)
+/* Check cancellation and paced work before another metadata batch. */
+static int checkpoint(struct scan *s, int flush)
 {
-    return (++s->ticks % 4096 == 0) && s->cancelled && s->cancelled();
+    if (!flush && (++s->ticks % 128) != 0)
+        return OK;
+    if (!s->poll)
+        return OK;
+    int status = s->poll(s->ticks - s->billed_ticks, s->out->count - s->billed_links);
+    s->billed_ticks = s->ticks;
+    s->billed_links = s->out->count;
+    return status;
 }
 
 #ifdef __APPLE__
@@ -283,7 +289,7 @@ struct attrs {
                 ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FLAGS)
 #define FILES (ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
 
-static int bulk(struct scan *s, int fd, unsigned depth, size_t prefix, char *buffer, size_t size)
+static int bulk(struct scan *s, int fd, unsigned depth, char *buffer, size_t size)
 {
     struct attrlist request = {
         .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = REQUIRED | ATTR_CMN_ERROR, .fileattr = FILES
@@ -296,8 +302,9 @@ static int bulk(struct scan *s, int fd, unsigned depth, size_t prefix, char *buf
             return OK;
         size_t pos = 0;
         for (int i = 0; i < entries; ++i) {
-            if (stopped(s))
-                return CANCELLED;
+            int status = checkpoint(s, 0);
+            if (status != OK)
+                return status;
             const size_t header = offsetof(struct attrs, links);
             if (size - pos < header)
                 return RETRY;
@@ -329,7 +336,7 @@ static int bulk(struct scan *s, int fd, unsigned depth, size_t prefix, char *buf
                 if (name[length - 1] || memchr(name, 0, length - 1) ||
                     memchr(name, '/', length) || !strcmp(name, ".") || !strcmp(name, ".."))
                     return RETRY;
-                int result = visit(s, fd, name, depth, prefix);
+                int result = visit(s, fd, name, depth);
                 if (result != OK)
                     return result;
             }
@@ -338,12 +345,12 @@ static int bulk(struct scan *s, int fd, unsigned depth, size_t prefix, char *buf
     }
 }
 
-static int walk(struct scan *s, int fd, unsigned depth, size_t prefix)
+static int walk(struct scan *s, int fd, unsigned depth)
 {
     /* Avoid growing the stack while a large tree is open. */
     size_t size = depth < 8 ? 64 * 1024 : 8 * 1024;
     char *buffer = malloc(size);
-    int result = buffer ? bulk(s, fd, depth, prefix, buffer, size) : RETRY;
+    int result = buffer ? bulk(s, fd, depth, buffer, size) : RETRY;
     free(buffer);
     close(fd);
     return result;
@@ -351,7 +358,7 @@ static int walk(struct scan *s, int fd, unsigned depth, size_t prefix)
 
 #else
 
-static int walk(struct scan *s, int fd, unsigned depth, size_t prefix)
+static int walk(struct scan *s, int fd, unsigned depth)
 {
     DIR *dir = fdopendir(fd);
     if (!dir) {
@@ -367,14 +374,12 @@ static int walk(struct scan *s, int fd, unsigned depth, size_t prefix)
                 result = RETRY;
             break;
         }
-        if (stopped(s)) {
-            result = CANCELLED;
-            break;
-        }
         const char *name = item->d_name;
         if (!strcmp(name, ".") || !strcmp(name, ".."))
             continue;
-        result = visit(s, fd, name, depth, prefix);
+        result = checkpoint(s, 0);
+        if (result == OK)
+            result = visit(s, fd, name, depth);
     }
     closedir(dir);
     return result;
@@ -382,31 +387,28 @@ static int walk(struct scan *s, int fd, unsigned depth, size_t prefix)
 
 #endif
 
-int hb_walk(int fd, struct totals *out, const char *const *cuts, size_t count,
-            size_t max_length, int (*cancelled)(void), int split)
+int hb_walk(int fd, struct totals *out, const uint64_t *cuts, size_t count,
+            size_t link_limit, int (*poll)(size_t, size_t), int split)
 {
     struct stat st;
-    if (fstat(fd, &st) || !S_ISDIR(st.st_mode) || st.st_blocks < 0 || max_length == SIZE_MAX)
+    if (fstat(fd, &st) || !S_ISDIR(st.st_mode) || st.st_blocks < 0)
         return RETRY;
     *out = (struct totals){.allocated = (uint64_t)st.st_blocks * 512};
     struct scan scan = {
         .out = out, .device = st.st_dev, .cuts = cuts, .cut_count = count,
-        .max_length = max_length, .cancelled = cancelled
+        .link_limit = link_limit, .poll = poll
     };
-    if (count) {
-        scan.relative = malloc(max_length + 1);
-        if (!scan.relative)
-            return RETRY;
-    }
     struct helper helper = {.fd = -1};
     scan.helper = split ? &helper : NULL;
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    int result = copy == -1 ? RETRY : walk(&scan, copy, 0, 0);
+    int result = copy == -1 ? RETRY : walk(&scan, copy, 0);
+    int status = checkpoint(&scan, 1);
+    if (status != OK)
+        result = status;
     if (helper.running) {
         int other = finish(&helper, out);
-        if (other == CANCELLED || result == OK)
+        if (other == CANCELLED || other == LIMIT || result == OK)
             result = other;
     }
-    free(scan.relative);
     return result;
 }

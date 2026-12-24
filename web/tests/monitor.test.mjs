@@ -209,3 +209,99 @@ test('monitor supports sparse histories, warning drill-down, budget preview and 
   assert.equal(actions.length,3)
   assert.deepEqual(errors,[])
 })
+
+test('offline recovery, bounded history, compact details, cancellation and unsaved results', {timeout:30000}, async t=>{
+  const root=resolve('monitor-dist')
+  const browser=await chromium.launch({executablePath:process.env.HBDATA_TEST_CHROMIUM})
+  t.after(()=>browser.close())
+  const page=await browser.newPage({viewport:{width:350,height:830}})
+  page.setDefaultTimeout(4500)
+  const errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  const base='http://127.0.0.1:51719'
+  const view=supplied()
+  const project=view.projects[0]
+  Object.assign(view,{
+    latest_id:120, sample_count:120, history_limit:100, evict_next:21, oldest_at:at(0),
+    evict_through:at(5), compact:true, projects:[{...project,history:[],roots:[]}],
+  })
+  let damaged=true, reads=0, scans=0, details=0, repairs=0, release, current=''
+  const waitForCancellation=new Promise(resolve=>{release=resolve})
+  await page.route('**/*',async route=>{
+    const req=route.request()
+    const url=new URL(req.url())
+    assert.equal(url.origin,base)
+    if(!url.pathname.startsWith('/api/v1/monitor')){
+      const path=url.pathname==='/monitor'?'/index.html':url.pathname
+      assert.ok(path==='/index.html'||/^\/(assets\/[\w.-]+|mark.svg)$/.test(path))
+      return route.fulfill({path:root+path})
+    }
+    assert.equal(req.headers().authorization,'Bearer offline-token')
+    if(req.method()==='GET') {
+      if(url.pathname.endsWith('/detail')) {
+        details++
+        assert.equal(url.searchParams.get('latest_id'),'120')
+        assert.equal(url.searchParams.get('project_id'),project.id)
+        return route.fulfill({json:{...project,latest_id:120}})
+      }
+      reads++
+      if(damaged) return route.fulfill({status:409,json:{error:{code:'recovery_required',message:'需要修复'}}})
+      return route.fulfill({json:view})
+    }
+    assert.equal(req.headers()['x-hbdata-request'],'1')
+    if(url.pathname.endsWith('/recover')) {
+      repairs++
+      assert.deepEqual(req.postDataJSON(),{confirm:true})
+      damaged=false
+      return route.fulfill({json:{ok:true}})
+    }
+    const id=url.searchParams.get('request_id')
+    if(url.pathname.endsWith('/cancel')) {
+      assert.equal(id,current)
+      await route.fulfill({json:{ok:true}})
+      release()
+      return
+    }
+    assert.ok(url.pathname.endsWith('/scan'))
+    assert.match(id,/^[a-f0-9-]{36}$/)
+    assert.equal(url.searchParams.get('base_id'),'120')
+    scans++
+    current=id
+    if(scans===1) {
+      await waitForCancellation
+      return route.fulfill({status:409,json:{error:{code:'cancelled',message:'已取消刷新'}}})
+    }
+    const out={...view,batch_id:id,saved:false,observed_at:at(43)}
+    return route.fulfill({json:{scanning:false,snapshot:out}})
+  })
+  const button=name=>page.getByRole('button',{name,exact:true})
+  await page.goto(base+'/monitor#token=offline-token')
+  page.once('dialog',d=>d.dismiss())
+  await button('修复监控记录').click()
+  assert.equal(repairs,0)
+  page.once('dialog',d=>d.accept())
+  await button('修复监控记录').click()
+  await page.getByText(/移除最早 21 轮/).waitFor()
+  assert.equal(repairs,1)
+  assert.equal(reads,2)
+  assert.equal(scans,0)
+  assert.equal(details,0)
+  await button('research-fixture').click()
+  await page.getByRole('slider').waitFor()
+  assert.equal(details,1)
+  await button('关闭').click()
+  await button('刷新').click()
+  await button('取消本次刷新').click()
+  await page.getByText(/已取消刷新/).waitFor()
+  await button('刷新').click()
+  await page.getByText(/本次刷新.*未保存/).waitFor()
+  assert.equal(await page.locator('.obs-refresh time').getAttribute('datetime'),view.last_scan)
+  assert.equal(await page.locator('html').evaluate(el=>el.scrollWidth),350)
+  assert.equal(scans,2)
+  assert.equal(reads,2)
+  await button('重读记录').click()
+  await page.getByText(/本次刷新.*未保存/).waitFor({state:'hidden'})
+  assert.equal(reads,3)
+  assert.equal(scans,2)
+  assert.deepEqual(errors,[])
+})

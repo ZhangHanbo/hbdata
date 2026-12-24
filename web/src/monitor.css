@@ -278,3 +278,10 @@
   .obs-tabs button {font-size:12px}
   .obs-mobile-label,.obs-day,.obs-diff {font-size:11px}
 }
+
+.obs-retention:empty {display:none}
+.obs-retention {display:grid;gap:5px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.obs-retention strong {font-weight:600}
+.obs-progress {display:flex;align-items:center;flex-wrap:wrap;gap:10px;font-size:13px}
+.obs-retention {color:var(--muted2)}
+.obs-retention strong {color:#895316}
