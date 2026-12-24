@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import storage
-from .catalog import Problem, encode, ident, sha, utc
+from .catalog import DEFAULTS, REQUIRED_TABLES, Problem, encode, ident, sha, utc
 
 MARKER = ".hbdata-v1"
 HEADER = "HBData v1\n"
@@ -175,31 +175,108 @@ def _paths(db, old, tree, new=None):
         _require(str(rel) in directories, "登记路径已移动或目录缺失")
         return str((new or old) / rel)
 
-    def total(prefix):
-        return sum(e["size"] for e in tree["files"] if e["path"].startswith(prefix + "/"))
+    totals, outputs = {}, {}
+    if new:
+        for e in tree["files"]:
+            parts = e["path"].split("/", 3)
+            prefix = "/".join(parts[:2])
+            totals[prefix] = totals.get(prefix, 0) + e["size"]
+            if len(parts) == 4 and parts[0] == "runs" and parts[2] in ("work", "output"):
+                outputs[prefix] = outputs.get(prefix, 0) + e["size"]
+    has_clones = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='view_clones'"
+    ).fetchone()
+    if new:
+        # Rebase incomplete materializations without publishing their contents.
+        for item in db.execute("""SELECT rowid,target FROM intents WHERE operation='assets.materialize'
+             AND status IN ('pending','interrupted')""").fetchall():
+            original = Path(item["target"])
+            _require(original.parent == old / "views", "中断的副本路径越界")
+            db.execute(
+                "UPDATE intents SET target=? WHERE rowid=?",
+                (str(new / "views" / ident(original.name)), item["rowid"]),
+            )
 
     for row in db.execute("SELECT path FROM views").fetchall():
         view = move(row["path"], "views")
         if new:
-            logical = total(str(Path(row["path"]).relative_to(old)))
+            logical = totals.get(str(Path(row["path"]).relative_to(old)), 0)
             db.execute("UPDATE views SET path=?,bytes=? WHERE path=?", (view, logical, row["path"]))
+            if has_clones:
+                # Offline recovery is a full byte copy, including original APFS clones.
+                db.execute(
+                    "UPDATE view_clones SET path=?,original_files='{}' WHERE path=?",
+                    (view, row["path"]),
+                )
     for row in db.execute(
-        "SELECT rowid, operation, reply, target FROM intents WHERE status='committed'"
+        "SELECT rowid, project_id, operation, reply, target FROM intents WHERE status='committed'"
     ).fetchall():
         reply = json.loads(row["reply"])
         target = row["target"]
         if row["operation"] == "assets.materialize":
             _require(target == reply["path"], "视图回执路径不一致")
             target = reply["path"] = move(target, "views")
+            view = db.execute(
+                "SELECT bytes FROM views WHERE project_id=? AND path=? AND version_id=?",
+                (row["project_id"], target, reply["version_id"]),
+            ).fetchone()
+            _require(view, "视图回执找不到对应的工作副本")
+            if new:
+                reply["charged_bytes"] = view["bytes"]
         elif row["operation"] == "runs.begin":
             run = "runs/" + ident(target)
+            job = db.execute(
+                "SELECT input_ids FROM runs WHERE project_id=? AND run_id=?",
+                (row["project_id"], target),
+            ).fetchone()
+            _require(
+                job
+                and reply["run_id"] == target
+                and set(reply["inputs"]) == set(json.loads(job["input_ids"])),
+                "任务回执引用无效",
+            )
             for key in ("path", "output", "work"):
+                expected = old / run if key == "path" else old / run / key
+                _require(Path(reply[key]) == expected, "任务回执路径不一致")
                 reply[key] = move(reply[key], run)
-            reply["inputs"] = {k: move(v, run + "/inputs") for k, v in reply["inputs"].items()}
+            for key, path in reply["inputs"].items():
+                _require(Path(path) == old / run / "inputs" / ident(key), "任务输入路径不一致")
+                reply["inputs"][key] = move(path, run + "/inputs")
             if new:
-                db.execute("UPDATE runs SET accounted_bytes=? WHERE run_id=?", (total(run), target))
+                # A recovery copy can include changes since the last heartbeat.
+                # Do not charge those files again when the task is reconciled.
+                produced = outputs.get(run, 0)
+                prior = db.execute("SELECT bytes FROM run_usage WHERE run_id=?", (target,)).fetchone()
+                spent = max(0, produced - (prior[0] if prior else 0))
+                db.execute(
+                    "UPDATE runs SET accounted_bytes=?,reserved_bytes=max(0,reserved_bytes-?) WHERE run_id=?",
+                    (totals.get(run, 0), spent, target),
+                )
+                db.execute(
+                    """INSERT INTO run_usage VALUES(?,?) ON CONFLICT(run_id)
+                             DO UPDATE SET bytes=excluded.bytes""",
+                    (target, produced),
+                )
+        elif row["operation"] == "outputs.stage":
+            _require(
+                reply["stage_id"] == target
+                and db.execute(
+                    "SELECT 1 FROM stages WHERE project_id=? AND stage_id=? AND digest=?",
+                    (row["project_id"], target, reply["digest"]),
+                ).fetchone(),
+                "暂存回执引用无效",
+            )
+            continue
         else:
             _require(not Path(target).is_absolute(), "存在未知的本地绝对路径")
+            _require(
+                reply["version_id"] == target
+                and db.execute(
+                    "SELECT 1 FROM assets WHERE project_id=? AND version_id=? AND digest=?",
+                    (row["project_id"], target, reply["digest"]),
+                ).fetchone(),
+                "发布回执引用无效",
+            )
             continue
         if new:
             db.execute(
@@ -208,7 +285,76 @@ def _paths(db, old, tree, new=None):
             )
 
 
-def _inspect(root, original, tree):
+def _references(db, tree, original, recovery_only):
+    """v1 intentionally predates SQL foreign keys; check the application links too."""
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    _require(REQUIRED_TABLES <= tables, "缺少受管账本表")
+    dirs = set(tree["directories"])
+    for project in db.execute("SELECT * FROM projects"):
+        pid = ident(project["project_id"])
+        _require(f"projects/{pid}/inbox" in dirs, f"项目 {pid} 缺少收件目录")
+        config = json.loads(project["overrides"])
+        _require(
+            isinstance(config, dict)
+            and type(config.get("limit_bytes", 1)) is int
+            and config.get("limit_bytes", 1) > 0,
+            f"项目 {pid} 的预算设置不可用",
+        )
+    for table in ("assets", "runs", "views", "stages", "handoffs", "intents"):
+        _require(
+            not db.execute(
+                f"SELECT 1 FROM {table} t LEFT JOIN projects p USING(project_id) WHERE p.project_id IS NULL LIMIT 1"
+            ).fetchone(),
+            f"{table} 引用了不存在的项目",
+        )
+    _require(
+        not db.execute("""SELECT 1 FROM views v LEFT JOIN assets a USING(version_id)
+           WHERE a.version_id IS NULL OR (a.project_id<>v.project_id AND a.public=0) LIMIT 1""").fetchone(),
+        "工作副本引用无效",
+    )
+    for view in db.execute("SELECT path FROM views"):
+        _require(Path(view["path"]).parent == original / "views", "工作副本路径与数据根不匹配")
+    for run in db.execute("SELECT * FROM runs"):
+        prefix = "runs/" + ident(run["run_id"])
+        _require(
+            all(f"{prefix}/{name}" in dirs for name in ("inputs", "work", "output")),
+            f"任务目录缺失，{prefix}",
+        )
+        keys = json.loads(run["input_ids"])
+        _require(isinstance(keys, list), "任务输入列表无效")
+        for key in keys:
+            _require(
+                f"{prefix}/inputs/{ident(key)}" in dirs
+                and db.execute(
+                    "SELECT 1 FROM assets WHERE version_id=? AND (project_id=? OR public=1)",
+                    (key, run["project_id"]),
+                ).fetchone(),
+                f"任务输入缺失，{prefix}",
+            )
+    for table, status in (("stages", "published"), ("handoffs", "received")):
+        _require(
+            not db.execute(
+                f"""SELECT 1 FROM {table} t
+             LEFT JOIN runs r ON t.run_id=r.run_id AND t.project_id=r.project_id
+             LEFT JOIN assets a ON a.version_id=t.version_id AND a.project_id=t.project_id
+             WHERE r.run_id IS NULL OR (t.status=? AND a.version_id IS NULL)
+             OR (t.status<>? AND t.version_id IS NOT NULL) LIMIT 1""",
+                (status, status),
+            ).fetchone(),
+            f"{table} 的任务或版本引用无效",
+        )
+    _require(type(recovery_only) is bool, "请明确选择备份类型")
+    if not recovery_only:
+        for query in (
+            "SELECT 1 FROM runs WHERE status NOT IN ('succeeded','failed','cancelled') OR reserved_bytes!=0",
+            "SELECT 1 FROM intents WHERE status NOT IN ('committed','preserved') OR (status='committed' AND reserved_bytes!=0)",
+            "SELECT 1 FROM handoffs WHERE status NOT IN ('received','failed','preserved')",
+            "SELECT 1 FROM stages WHERE status NOT IN ('published','aborted')",
+        ):
+            _require(not db.execute(query).fetchone(), "存在未完成任务、交接或未结算操作")
+
+
+def _inspect(root, original, tree, *, recovery_only=False):
     with closing(_db(root)) as db:
         _require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "不支持的目录账本版本")
         _require([r[0] for r in db.execute("PRAGMA integrity_check")] == ["ok"], "账本完整性检查失败")
@@ -217,14 +363,12 @@ def _inspect(root, original, tree):
             not db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('view','trigger')").fetchone(),
             "账本存在未知视图或触发器",
         )
-        for query in (
-            "SELECT 1 FROM runs WHERE status NOT IN ('succeeded','failed','cancelled') OR reserved_bytes!=0",
-            "SELECT 1 FROM intents WHERE status NOT IN ('committed','preserved') OR (status='committed' AND reserved_bytes!=0)",
-            "SELECT 1 FROM handoffs WHERE status NOT IN ('received','failed')",
-            "SELECT 1 FROM stages WHERE status NOT IN ('published','aborted')",
-        ):
-            _require(not db.execute(query).fetchone(), "存在未完成任务、交接或未结算操作")
+        _references(db, tree, original, recovery_only)
         _paths(db, original, tree)
+        registered = {
+            (r["domain"], r["digest"]): r["bytes"] for r in db.execute("SELECT * FROM objects")
+        }
+        seen = set()
         for row in db.execute("SELECT * FROM assets"):
             manifest = json.loads(row["manifest"])
             domain = "public" if row["public"] else ident(row["project_id"])
@@ -234,25 +378,39 @@ def _inspect(root, original, tree):
                 and _read(root / "manifests", ident(row["version_id"])) == row["manifest"],
                 "独立清单与账本不一致",
             )
-            storage.verify(root / "objects" / domain / "sha256", manifest)
+            storage._validate(manifest)
+            for entry in manifest["files"]:
+                key = (domain, entry["sha256"])
+                _require(registered.get(key) == entry["size"], "对象账本与清单不一致")
+            # _inventory already hashed this exact tree. The copy has its own
+            # independent inventory check. Verify one object per domain/digest
+            # per inspection even if hundreds of versions reference that file.
+            fresh = [entry for entry in manifest["files"] if (domain, entry["sha256"]) not in seen]
+            if fresh or not manifest["files"]:
+                subset = storage._manifest(manifest["directories"], fresh)
+                storage.verify(root / "objects" / domain / "sha256", subset)
+                seen.update((domain, e["sha256"]) for e in fresh)
+        _require(len(seen) == len(registered), "账本存在无所属版本的对象")
         cfg = json.loads(db.execute("SELECT body FROM config WHERE id=1").fetchone()[0])
+        _require(isinstance(cfg, dict) and DEFAULTS.keys() <= cfg.keys(), "缺少全局策略字段")
         _require(type(cfg["floor_bytes"]) is int and cfg["floor_bytes"] > 0, "保护余量无效")
         return cfg
 
 
-def backup(source: Path, destination: Path) -> dict:
+def backup(source: Path, destination: Path, *, recovery_only: bool = False) -> dict:
     root, target = _path(source), _path(destination)
     _fresh(root, target)
     with _locked(root):
         tree = _inventory(root)
-        config = _inspect(root, root, tree)
+        config = _inspect(root, root, tree, recovery_only=recovery_only)
         _capacity(root, target.parent, tree, config["floor_bytes"])
         _mkdir(target)
         payload = target / "payload"
         _copy(root, payload, tree, config["floor_bytes"])
-        _inspect(payload, root, tree)
+        _inspect(payload, root, tree, recovery_only=recovery_only)
         receipt = {
             "marker": HEADER,
+            "recovery_only": recovery_only,
             "root": str(root),
             "digest": tree["digest"],
             "bytes": tree["bytes"],
@@ -260,10 +418,17 @@ def backup(source: Path, destination: Path) -> dict:
         }
         checksum = sha(encode(receipt))
         _write(target, "receipt.json", encode({"receipt": receipt, "sha256": checksum}))
-        return {"snapshot": str(target), "bytes": tree["bytes"], "sha256": checksum}
+        return {
+            "snapshot": str(target),
+            "bytes": tree["bytes"],
+            "sha256": checksum,
+            "recovery_only": recovery_only,
+        }
 
 
-def restore(source: Path, destination: Path, expected_sha256: str | None = None) -> dict:
+def restore(
+    source: Path, destination: Path, expected_sha256: str | None = None, *, recovery_only: bool = False
+) -> dict:
     snapshot, target = _path(source), _path(destination)
     _fresh(snapshot, target)
     _private(snapshot)
@@ -275,6 +440,10 @@ def restore(source: Path, destination: Path, expected_sha256: str | None = None)
     checksum = sha(encode(receipt))
     _require(receipt["marker"] == HEADER and packet["sha256"] == checksum, "备份回执校验失败")
     _require(expected_sha256 is None or expected_sha256 == checksum, "备份摘要与外部记录不一致")
+    _require(
+        receipt.get("recovery_only", False) is recovery_only,
+        "故障现场副本仅可显式使用 --recovery-only 恢复，需独立核实未结算操作",
+    )
     original = Path(receipt["root"])
     _require(original.is_absolute() and ".." not in original.parts, "源数据根无效")
     storage._disjoint(original, target)
@@ -284,10 +453,13 @@ def restore(source: Path, destination: Path, expected_sha256: str | None = None)
         _require(
             tree["digest"] == receipt["digest"] and tree["bytes"] == receipt["bytes"], "备份内容已变化"
         )
-        cfg = _inspect(payload, original, tree)
+        cfg = _inspect(payload, original, tree, recovery_only=recovery_only)
         _copy(payload, target, tree, cfg["floor_bytes"])
         with closing(_db(target, writable=True)) as db, db:
             _paths(db, original, tree, target)
+            if recovery_only:
+                db.execute("UPDATE runs SET status='unknown' WHERE status='running'")
+                db.execute("UPDATE intents SET status='interrupted' WHERE status='pending'")
             cfg.update(paused=True, auto_quarantine=False, revision=cfg["revision"] + 1)
             db.execute("UPDATE config SET body=? WHERE id=1", (encode(cfg),))
             for row in db.execute("SELECT project_id, overrides FROM projects").fetchall():
@@ -304,10 +476,16 @@ def restore(source: Path, destination: Path, expected_sha256: str | None = None)
             )
         with (target / "catalog.sqlite").open("rb") as file:
             os.fsync(file.fileno())
-        actual = _inspect(target, target, _inventory(target))
+        actual = _inspect(target, target, _inventory(target), recovery_only=recovery_only)
         _require(actual["paused"] and not actual["auto_quarantine"], "未能安全暂停恢复后的自动处理")
         _write(target, MARKER, HEADER)
-        return {"restored": str(target), "paused": True, "auto_quarantine": False, "sha256": checksum}
+        return {
+            "restored": str(target),
+            "recovery_only": recovery_only,
+            "paused": True,
+            "auto_quarantine": False,
+            "sha256": checksum,
+        }
 
 
 def main():
@@ -317,14 +495,19 @@ def main():
         command = commands.add_parser(name)
         command.add_argument("source", type=Path)
         command.add_argument("destination", type=Path)
+        command.add_argument(
+            "--recovery-only", action="store_true", help="仅供故障恢复，保留未结算现场并显式标注"
+        )
         if name == "restore":
             command.add_argument("--sha256", help="External receipt digest")
     args = parser.parse_args()
     try:
         if args.operation == "backup":
-            result = backup(args.source, args.destination)
+            result = backup(args.source, args.destination, recovery_only=args.recovery_only)
         else:
-            result = restore(args.source, args.destination, args.sha256)
+            result = restore(
+                args.source, args.destination, args.sha256, recovery_only=args.recovery_only
+            )
     except (
         RecoveryError,
         storage.StorageError,

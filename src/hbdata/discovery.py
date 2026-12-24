@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from .associations import DATA_CONTAINERS, tool_roots
+from .scan_limits import Exhausted
 
 _OPEN_DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
 _DATALESS = getattr(stat, "SF_DATALESS", 0x40000000 if sys.platform == "darwin" else 0)
@@ -172,7 +173,8 @@ def _git_pointer(fd: int, path: Path) -> tuple[str, Path | None]:
 
 
 class _Scan:
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, guard=None):
+        self.guard = guard
         self.home = home
         self.items: dict[Path, dict] = {}
         self.links: dict[Path, Path] = {}
@@ -223,6 +225,8 @@ class _Scan:
         source_count = 0
         with os.scandir(fd) as candidates:
             for entry in candidates:
+                if self.guard:
+                    self.guard.step()
                 self.entries += 1
                 if self.entries > _MAX_ENTRIES:
                     self.limit_hit = True
@@ -238,6 +242,9 @@ class _Scan:
                 if entry.is_dir(follow_symlinks=False):
                     if name.endswith(".xcodeproj"):
                         markers.add("Xcode")
+                    if len(children) >= _MAX_DIRS:
+                        self.limit_hit = True
+                        break
                     children.append(name)
                 elif entry.is_file(follow_symlinks=False):
                     if name in _MANIFESTS or name in {"README.md", "pyvenv.cfg", "requirements.txt"}:
@@ -277,6 +284,8 @@ class _Scan:
         return "", ""
 
     def _register(self, path, info, kind, basis):
+        if self.guard and len(self.items) >= self.guard.limits.roots:
+            raise Exhausted("工程数量超过本轮上限")
         self.items[path] = {
             "id": _identity(info),
             "name": path.name,
@@ -318,6 +327,8 @@ class _Scan:
         if depth == 0:
             ordered.sort(key=lambda child: child.casefold() not in {"projects", "research", "papers"})
         for name in ordered:
+            if self.guard:
+                self.guard.check()
             if self.limit_hit:
                 return
             child = path / name
@@ -345,6 +356,8 @@ class _Scan:
                     self.visit(subfd, child, depth + 1, inside or selected)
                 finally:
                     os.close(subfd)
+            except InterruptedError:
+                raise
             except UnicodeError:
                 self.warn(child, "目录名无法表示")
             except OSError:
@@ -379,17 +392,21 @@ class _Scan:
         }
 
 
-def discover(home: Path) -> dict:
+def discover(home: Path, *, guard=None) -> dict:
     """Return independent local roots, their nearest owners, and scan boundaries."""
     path = Path(home).absolute()
-    scan = _Scan(path)
+    scan = _Scan(path, guard)
     try:
         fd = os.open(path, _OPEN_DIR)
         try:
-            scan.tools = {path / name for name in tool_roots(path)}
+            scan.tools = {path / name for name in tool_roots(path, guard=guard)}
             scan.visit(fd, path, 0)
         finally:
             os.close(fd)
+    except InterruptedError:
+        raise
     except OSError:
         scan.warn(path, "主目录不可访问")
+    if scan.limit_hit and guard:
+        raise Exhausted("目录发现超限，无法确认计量边界")
     return scan.result()

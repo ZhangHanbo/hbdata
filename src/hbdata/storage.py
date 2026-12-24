@@ -307,12 +307,14 @@ def _publish(directory: int, temporary: str, digest: str) -> None:
     os.fsync(directory)
 
 
-def _put(store: int, source: int, entry: dict) -> None:
+def _put(store: int, source: int, entry: dict, authorized: set[str] | None) -> None:
     digest = entry["sha256"]
     with _descend(store, [digest[:2]], create=True) as parent:
         try:
             _stat(parent, digest)
         except FileNotFoundError:
+            if authorized is not None and digest not in authorized:
+                raise StorageError("已登记对象缺失，未预留修复空间，请先核对账本")
             temporary = ".pending-" + secrets.token_hex(16)
             output = os.open(temporary, _CREATE, 0o600, dir_fd=parent)
             try:
@@ -329,7 +331,7 @@ def _put(store: int, source: int, entry: dict) -> None:
 
 
 @_protected
-def ingest(source: Path, store: Path, manifest: dict) -> None:
+def ingest(source: Path, store: Path, manifest: dict, authorized: set[str] | None = None) -> None:
     """Re-read the frozen input and publish only content matching its manifest."""
     _validate(manifest)
     _disjoint(source, store)
@@ -344,7 +346,10 @@ def ingest(source: Path, store: Path, manifest: dict) -> None:
                 or entry["executable"] != bool(info.st_mode & stat.S_IXUSR)
             ):
                 raise StorageError(f"输入文件与清单不匹配，{path}")
-            _put(destination, fd, entry)
+            _put(destination, fd, entry, authorized)
+            if authorized is not None:
+                # A digest is reserved once, even if multiple input paths refer to it.
+                authorized.discard(entry["sha256"])
 
         directories = _walk(root, put)
     if pending or sorted(directories) != manifest["directories"]:
@@ -358,6 +363,32 @@ def _object(store: int, entry: dict) -> Iterator[int]:
         if os.fstat(fd).st_size != entry["size"]:
             raise StorageError("对象大小与清单不符")
         yield fd
+
+
+@_protected
+def check_registered(store: Path, registered: dict[str, int]) -> None:
+    """Fail closed before reservation if the catalog disagrees with stored files."""
+    if not registered:
+        return
+    with _root(store) as root:
+        for key, count in registered.items():
+            with _object(root, {"sha256": _digest(key), "size": count}):
+                pass
+
+
+@_protected
+def view_bytes(path: Path, original_clones: dict) -> int:
+    """Bill every file except an unchanged clone created by this service."""
+    total = 0
+
+    def visit(fd, name, info):
+        nonlocal total
+        if original_clones.get(name) != list(_version(info)):
+            total += info.st_size
+
+    with _root(path) as root:
+        _walk(root, visit)
+    return total
 
 
 @_protected
@@ -388,7 +419,13 @@ def _clone(source: int, parent: int, name: str) -> bool:
 
 
 def _replicate(
-    source: int, parent: int, entry: dict, writable: bool, clone: bool, allow_fallback: bool
+    source: int,
+    parent: int,
+    entry: dict,
+    writable: bool,
+    clone: bool,
+    allow_fallback: bool,
+    originals: dict | None,
 ) -> int:
     name = entry["path"].rsplit("/", 1)[-1]
     cloned = clone and _clone(source, parent, name)
@@ -406,8 +443,11 @@ def _replicate(
         mode = 0o400 | (0o200 if writable else 0) | (0o100 if entry["executable"] else 0)
         os.fchmod(output, mode)
         os.fsync(output)
-        if _version(os.fstat(output)) != _version(_stat(parent, name)):
+        version = _version(os.fstat(output))
+        if version != _version(_stat(parent, name)):
             raise StorageError("工作副本在校验时发生变化")
+        if cloned and originals is not None:
+            originals[entry["path"]] = list(version)
     finally:
         os.close(output)
     return 0 if cloned else entry["size"]
@@ -422,6 +462,7 @@ def materialize(
     writable: bool = False,
     clone: bool = True,
     allow_fallback: bool = True,
+    originals: dict | None = None,
 ) -> int:
     """Return full-copy logical bytes. Reserve them or set allow_fallback=False."""
     if not all(type(flag) is bool for flag in (writable, clone, allow_fallback)):
@@ -444,7 +485,7 @@ def materialize(
             for entry in manifest["files"]:
                 parts = entry["path"].split("/")[:-1]
                 with _descend(tree, parts) as fd, _object(objects, entry) as source:
-                    copied += _replicate(source, fd, entry, writable, clone, allow_fallback)
+                    copied += _replicate(source, fd, entry, writable, clone, allow_fallback, originals)
             for directory in reversed(manifest["directories"]):
                 with _descend(tree, directory.split("/")) as fd:
                     if not writable:

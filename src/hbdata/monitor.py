@@ -14,6 +14,7 @@ import socket
 import time
 import webbrowser
 from pathlib import Path
+from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -22,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
+from . import monitor_runtime as runtime
 from .catalog import Problem
 from .monitor_session import HOST, private_file, state_folder
 from .observer import Observer
@@ -33,6 +35,11 @@ def failure(status, code, message):
     return JSONResponse(
         {"error": {"code": code, "message": message, "details": {}}}, status_code=status
     )
+
+
+class Confirmation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    confirm: bool
 
 
 class BudgetRequest(BaseModel):
@@ -104,8 +111,20 @@ def create_monitor_app(observer: Observer, token: str, instance: str, stop=None)
         return JSONResponse(await run_in_threadpool(observer.snapshot))
 
     @app.post("/api/v1/monitor/scan")
-    def scan():
-        return observer.request_scan()
+    def scan(snapshot: bool = False, request_id: str | None = None, base_id: int | None = None):
+        return runtime.supervised(observer, snapshot=snapshot, request_id=request_id, base_id=base_id)
+
+    @app.get("/api/v1/monitor/detail")
+    def detail(project_id: str, latest_id: int | None = None):
+        return observer.detail(project_id, latest_id)
+
+    @app.post("/api/v1/monitor/cancel")
+    def cancel(request_id: str):
+        return observer.cancel(request_id)
+
+    @app.post("/api/v1/monitor/recover")
+    def recover(body: Confirmation):
+        return observer.recover(body.confirm)
 
     @app.post("/api/v1/monitor/budget")
     def change(body: BudgetRequest):
@@ -202,13 +221,22 @@ def session(folder):
     return None
 
 
-def launch(action):
+def launch(action, request_id=None):
     folder = state_folder()
     if action == "refresh":
         os.nice(6)
-        Observer(Path.home(), folder).request_scan()
-        print("本次空间统计已完成。")
+        request_id = request_id or str(uuid4())
+        runtime.validate(request_id, None)
+        print("本轮刷新编号 " + request_id, flush=True)
+        result = runtime.supervised(
+            Observer(Path.home(), folder), snapshot=True, request_id=request_id
+        )["snapshot"]
+        print("本次空间统计已完成。" if result["saved"] else "历史库或磁盘空间不足，本次未保存。")
+        if not result["saved"]:
+            print(json.dumps(result, ensure_ascii=False))
         return
+    if action == "status" and runtime.running(folder):
+        print("该主机有一轮手动刷新正在执行。")
     cfg = session(folder)
     if action == "open":
         if cfg:
@@ -254,10 +282,23 @@ def launch(action):
 def main():
     parser = argparse.ArgumentParser(description="HBData 手动空间统计")
     parser.add_argument(
-        "action", choices=["open", "refresh", "status", "stop"], default="open", nargs="?"
+        "action",
+        choices=["open", "refresh", "status", "stop", "recover", "cancel"],
+        default="open",
+        nargs="?",
     )
+    parser.add_argument("--confirm", action="store_true", help="确认验证独立恢复副本并启用")
+    parser.add_argument("--request-id", help="指定刷新或取消的请求 UUID")
     try:
-        launch(parser.parse_args().action)
+        args = parser.parse_args()
+        if args.action == "recover":
+            Observer(Path.home(), state_folder()).recover(args.confirm)
+            print("已验证并启用恢复副本，保留原账本和日志。")
+        elif args.action == "cancel":
+            Observer(Path.home(), state_folder()).cancel(args.request_id)
+            print("已请求取消。")
+        else:
+            launch(args.action, args.request_id)
     except (OSError, Problem) as exc:
         logging.getLogger(__name__).error("%s", exc)
         raise SystemExit(1) from exc

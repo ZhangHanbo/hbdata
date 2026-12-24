@@ -14,10 +14,12 @@ from hbdata.engine import ENDPOINTS, Engine
 from hbdata.server import create_app
 
 
-def test_client_live():
+def test_client_live(managed_volume):
     lab = Path(__file__).resolve().parents[1] / ".lab"
     lab.mkdir(exist_ok=True)
-    engine = Engine(lab / f"client-{uuid4().hex}")
+    root = lab / f"client-{uuid4().hex}"
+    managed_volume(root)
+    engine = Engine(root)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -44,11 +46,6 @@ def test_client_live():
             assert denied.value.status == 403
             assert denied.value.code == "forbidden"
 
-            # Keep the real host's production limits unchanged. A small CI disk
-            # may need an explicit floor in this brand new synthetic catalog.
-            if admin.overview()["disk"]["available_bytes"] < 1024**2:
-                preview = admin.policies.preview({"floor_bytes": 1024**2})
-                admin.policies.confirm(preview["preview_id"])
             folder = Path(project["inbox"]) / "sample"
             folder.mkdir()
             (folder / "data.txt").write_bytes(b"42")
@@ -57,6 +54,13 @@ def test_client_live():
             assert replay["version_id"] == asset["version_id"]
             assert client.assets.verify("probe", asset["version_id"])["verified"]
             assert client.budget.status("probe")["used_bytes"] == 2
+            run = client.runs.begin("probe", "job-1", 128)
+            rid = run["run_id"]
+            stage = client.outputs.stage("probe", rid, "scores", request_id="stage-1")
+            assert client.outputs.stage("probe", rid, "scores", request_id="stage-1") == stage
+            assert client.outputs.pending("probe", rid)["items"][0]["stage_id"] == stage["stage_id"]
+            client.outputs.abort("probe", stage["stage_id"])
+            client.runs.finish("probe", rid, "cancelled")
         finally:
             server.should_exit = True
             worker.join(timeout=10)

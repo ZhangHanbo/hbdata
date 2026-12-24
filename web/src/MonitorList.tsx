@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Folder, FolderGit2, FolderTree, GitBranch } from 'lucide-react'
 import { Empty, SearchField } from './components'
-import { matches, number, size } from './format'
+import { matches, number, size, when } from './format'
 import { filterBy, filters, formatPercent, pretty, readings, rootKinds, statusText,
   type Filter, type RootEntry, type Snapshot, type Watched } from './monitorModel'
 import { deltaLabel, Sparkline } from './Trends'
@@ -33,7 +33,11 @@ export function WatchLevel({project:p}:{project:Watched}) {
 
 export function MonitorBudget({project:p}:{project:Watched}) {
   const ratio=rate(p)
-  return ratio==null?<span className="obs-muted">{p.limit_bytes?'待核实 · '+size(p.limit_bytes):'等待基线'}</span>
+  return ratio==null?<span className="obs-muted">
+      {p.limit_bytes?'待核实 · '+size(p.limit_bytes):'等待基线'}
+      {!p.complete && (p.last_valid_level==='warning' || p.last_valid_level==='over') &&
+        <small className="obs-prior">上次{statusText[p.last_valid_level]}</small>}
+    </span>
     : <div className={'obs-meter obs-'+p.level}>
         <span><b>{formatPercent(ratio)}</b> <small> / {usage(p.limit_bytes)}</small></span>
         <div><i style={{width:Math.min(1,ratio)*100+'%'}}/></div>
@@ -52,8 +56,14 @@ function ProjectRow({p,select}:{p:Watched;select:()=>void}) {
         <small title={p.path}>{p.parent_id?'嵌套 · ':''}{parent || path}</small>
       </div>
     </div>
-    <div role="cell" className="obs-amount"><b>{usage(p.used_bytes)}</b>
-      <small>{!p.complete?'数据不全':p.external_bytes>0?'含关联 '+size(p.external_bytes):'工程目录'}</small>
+    <div role="cell" className="obs-amount">
+      {p.complete ? <>
+        <b>{usage(p.used_bytes)}</b>
+        <small>{p.external_bytes>0?'含关联 '+size(p.external_bytes):'工程目录'}</small>
+      </> : p.last_valid_bytes!=null ? <>
+        <b>上次 {size(p.last_valid_bytes)}</b>
+        <small className="obs-prior">{when(p.verified_at??p.last_complete??null)}</small>
+      </> : <span className="obs-muted">暂无有效读数</span>}
     </div>
     <div role="cell" className="obs-diff"><span>
       <small className="obs-mobile-label">较上次 </small>

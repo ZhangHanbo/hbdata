@@ -62,7 +62,7 @@ work = Path(run["work"])
 output = Path(run["output"])
 # 将 output 交给已获准的写入者，等待完整输出并关闭所有文件。
 api.runs.heartbeat(project, run_id)
-stage = api.outputs.stage(project, run_id, "scores")
+stage = api.outputs.stage(project, run_id, "scores", request_id="stage-001")
 published = api.outputs.commit(project, stage["stage_id"], request_id="commit-001")
 api.assets.verify(project, published["version_id"])
 api.runs.finish(project, run_id, status="succeeded")
@@ -71,6 +71,8 @@ api.runs.finish(project, run_id, status="succeeded")
 任务已为每个固定输入生成只读路径，无需额外调用 `materialize`。可在 `work` 中计算，准备公开为本项目版本的内容放入 `output`。
 
 `reserve_bytes` 是峰值预留，单位为字节。准备扩大写入前先调用 `runs.reserve_more` 追加额度。超过项目预算或全机保护底线会收到拒绝。普通工作区中的直接写入无法靠 SDK 硬性拦截。在缺少经过验证的强制隔离时，`risk="high"` 的任务会被拒绝。
+
+若暂存时未收到回执，用相同的 `request_id` 重试即可取回已保存的编号。旧客户端未传编号时，同一任务、名称、类别和摘要对应的未结算记录会复用。可用 `api.outputs.pending(project, run_id)["items"]` 或 `hbdata outputs pending --project-id demo --run-id RUN_ID` 找回未结算记录，重启后仍能查询。请求编号与当时的暂存回执绑定，主动取消之后如需重新暂存请使用新编号。
 
 `outputs.stage` 对整个输出目录生成暂存记录。从暂存到提交期间不要修改输出。明确中止时用 `outputs.abort`，随后按真实情况结束任务。任务终态为 `succeeded`、`failed` 或 `cancelled`。状态未明时保留现场并核对 `unknown` 任务，由管理员通过 `runs.reconcile` 对账。确认原进程仍在运行时使用 `running`。不要在请求超时后无条件标为成功或失败。
 
@@ -81,6 +83,8 @@ api.runs.finish(project, run_id, status="succeeded")
 3. 由结果生产方在已冻结的完整结果目录上运行 `hbdata manifest --source "$RESULT_DIR" --json`。此命令仅读取明确指定的本地目录，无需服务或令牌。默认输出清单版本、摘要、字节数和文件数。`--full` 会包含相对路径和每个文件的摘要，应按数据权限保护。
 4. 通过可信渠道取得生产方的完整清单摘要。在 `completed` 或 `partial` 状态下将该摘要作为 `receipt`，可以带 `sha256:` 前缀。不要用本机刚收到的半包计算预期摘要。文件内容、相对路径、空目录和可执行标志都会影响清单。
 5. 由原有传输工具把结果放入本机项目收件目录的子目录，再调用 `handoffs.receive`。缺失内容先补传。保留交接编号和原始回执以核对冲突。此流程不会替项目登录远端或管理远端空间。
+
+若已向结果生产方核实交接无法完成，管理员可调用 `api.handoffs.preserve(project, handoff_id, reason="已核实的具体原因")`。封存是终态，保留原始回执与核实记录，不把远程结果标为已接收。相关任务只能按实际情况结算为失败或取消。
 
 ### 策略与生命周期
 
@@ -116,10 +120,10 @@ api.runs.finish(project, run_id, status="succeeded")
 | `policies` | `effective`、`preview`、`confirm`、`pause` |
 | `assets` | `import-tree`、`resolve`、`verify`、`materialize` |
 | `runs` | `begin`、`heartbeat`、`reserve-more`、`finish`、`reconcile` |
-| `outputs` | `stage`、`commit`、`abort` |
+| `outputs` | `stage`、`pending`、`commit`、`abort` |
 | `retention` | `pin`、`release`、`explain`、`attest` |
 | `maintenance` | `plan`、`status`、`quarantine`、`restore`、`sweep`、`preserve` |
-| `handoffs` | `prepare`、`record`、`receive` |
+| `handoffs` | `prepare`、`record`、`receive`、`preserve` |
 | `budget.status`、`audit.list` | `budget status`、`audit list` |
 
 命令及参数名把 Python 下划线换成短横线。布尔开关使用 `--writable`、`--public`。恢复维护使用 `policies pause --resume`。列表使用 `--inputs v1 v2`。策略预览可用 `--changes -` 从标准输入读取 JSON。用 `--help` 查看每个操作的必填项。
@@ -145,7 +149,10 @@ except HBDataError as error:
     raise
 ```
 
-- 导入、取得工作副本、开始任务、提交输出、接收结果时，先把稳定的 `request_id` 存在调用方的任务记录里。同一项目内每项新操作使用不同编号。同一操作重试时保持编号、参数和输入内容相同。标识以英文字母或数字开头，后续可含字母、数字、点、下划线和短横线，总长不超过 96。
+- 导入、取得工作副本、开始任务、暂存与提交输出、接收结果时，先把稳定的 `request_id` 存在调用方的任务记录里。同一项目内每项新操作使用不同编号。同一操作重试时保持编号、参数和输入内容相同。标识以英文字母或数字开头，后续可含字母、数字、点、下划线和短横线，总长不超过 96。
 - 客户端不自动重发。请求超时、断开连接或返回格式异常时，写操作可能已经落地。先查任务、`audit.list`、`maintenance.status` 或已知版本，尤其不要盲目重发追加额度、轮换令牌、策略确认等没有请求编号的操作。
+- `busy` 表示项目正在处理互斥操作或并发校验已达上限。稍后重试时保留原请求号，避免重复写入。
+- `overview()` 的 `project_errors` 列出无法读取的项目与错误码。受影响的项目不会按零占用展示，其他项目仍可查询。
+- `integrity` 可能意味着已登记对象缺失或不匹配。先核对账本、原始材料和可信备份。重复导入不会以零新增空间代价自动重建缺失的对象。
 - `quota` 和 `disk_floor` 分别表示归属方额度或全机余量不足。查看 `details` 中可用、申请和短缺字节数。先减小批次或申请调整配置。勿绕过限额。
 - 请求体上限为 64 KiB。底层协议通过 `GET /api/v1/overview` 和 `POST /api/v1/<组名>.<方法名>` 传递 JSON 对象。POST 使用原 Python 下划线名称、`Content-Type: application/json` 和 `X-HBData-Request: 1`。两类请求都需 `Authorization: Bearer <token>`。授权和校验由服务端执行。

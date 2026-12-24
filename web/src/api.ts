@@ -26,11 +26,11 @@ export async function request<T>(token: string, operation: string, data?: object
       redirect: 'error',
       mode: 'same-origin',
       cache: 'no-store',
-      signal: AbortSignal.timeout(data === undefined ? 15000 : operation === 'monitor/scan' ? 600000 : 60000),
+      signal: AbortSignal.timeout(data === undefined ? 15000 : operation.split('?')[0] === 'monitor/scan' ? 600000 : 60000),
       body: data === undefined ? undefined : JSON.stringify(data),
     })
   } catch {
-    if (operation === 'monitor/scan') {
+    if (operation.split('?')[0] === 'monitor/scan') {
       throw new ApiError(0, 'NETWORK', '未收到刷新结果，请稍后重新打开页面核对上次刷新时间。')
     }
     throw new ApiError(0, 'NETWORK', data === undefined

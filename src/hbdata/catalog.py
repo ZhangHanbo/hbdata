@@ -115,7 +115,28 @@ def own_dir(path: Path):
     return path
 
 
+REQUIRED_TABLES = frozenset(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA))
+
+
+# This table is additive. Older v1 catalogs have no clone provenance; account
+# for their views as full copies until a new view is made.
+AUXILIARY = """
+CREATE TABLE IF NOT EXISTS view_clones(
+ path TEXT PRIMARY KEY, original_files TEXT NOT NULL);
+"""
+
+
 class Catalog:
+    @property
+    def db(self):
+        # Engine requests have independent rollback domains. Offline tools and
+        # single-threaded Jobs users still use the owner connection.
+        return getattr(self._request, "connection", self._owner_db)
+
+    def begin_write(self):
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN IMMEDIATE")
+
     def __init__(self, root: Path):
         root = Path(root).expanduser().absolute()
         check(
@@ -171,6 +192,7 @@ class Catalog:
             self._lock.close()
             raise Problem("busy", "此目录已有运行中的服务") from exc
         self.mutex = threading.RLock()
+        self._request = threading.local()
         try:
             for component in ("projects", "objects", "runs", "views", "manifests"):
                 own_dir(path / component)
@@ -190,7 +212,7 @@ class Catalog:
                 for p in [self.root]
                 + [self.root / name for name in ("runs", "manifests", "objects", "views", "projects")]
             }
-            self.db = sqlite3.connect(
+            self._owner_db = sqlite3.connect(
                 path / "catalog.sqlite", isolation_level=None, check_same_thread=False
             )
             self.db.row_factory = sqlite3.Row
@@ -203,13 +225,13 @@ class Catalog:
                 "不支持的目录版本",
             )
             if not fresh:
-                tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA))
                 existing = {
                     row[0]
                     for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 }
                 check(
-                    tables <= existing and self.scalar("SELECT COUNT(*) FROM config WHERE id=1") == 1,
+                    REQUIRED_TABLES <= existing
+                    and self.scalar("SELECT COUNT(*) FROM config WHERE id=1") == 1,
                     "已有账本不完整，请核验备份",
                     "damaged_root",
                     409,
@@ -218,7 +240,9 @@ class Catalog:
                     self.scalar("PRAGMA quick_check") == "ok", "账本完整性检查失败", "damaged_root", 409
                 )
             self.db.executescript(
-                "PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;" + SCHEMA
+                "PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"
+                + SCHEMA
+                + AUXILIARY
             )
             self.db.execute("INSERT OR IGNORE INTO config VALUES (1,?)", (encode(DEFAULTS),))
             self.db.execute("UPDATE intents SET status='interrupted' WHERE status='pending'")
@@ -283,10 +307,12 @@ class Catalog:
         check(result, "请使用有效的本机令牌", "unauthorized", 401)
         return result["project_id"]
 
-    def intent(self, project_id, request_id, operation, fingerprint, domain, amount, target):
-        """Persist intent and reservation before any filesystem write. Keep owner lock during IO."""
+    def intent(
+        self, project_id, request_id, operation, fingerprint, domain, amount, target, *, physical
+    ):
+        """Reserve the physical write peak until publication. The logical quota is separate."""
         self.sql(
-            "INSERT INTO intents VALUES(?,?,?,?,'pending',?,?,?,NULL,?)",
+            "INSERT INTO intents VALUES(?,?,?,?,'pending',?,?,?,?,?)",
             project_id,
             request_id,
             operation,
@@ -294,6 +320,7 @@ class Catalog:
             domain,
             amount,
             target,
+            encode({"physical_bytes": physical}),
             utc(),
         )
         self.audit(
@@ -301,6 +328,8 @@ class Catalog:
             project_id,
             encode({"operation": operation, "request_id": request_id, "bytes": amount}),
         )
+        if hasattr(self._request, "connection"):
+            self._request.intent = (project_id, request_id)
         self.db.commit()
 
     def complete(self, project_id, request_id, reply):

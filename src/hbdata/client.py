@@ -287,9 +287,27 @@ class Runs(_Namespace):
 class Outputs(_Namespace):
     """暂存和提交任务产物。"""
 
-    def stage(self, project_id: str, run_id: str, name: str, kind: str = "result") -> Result:
-        """为整个任务输出目录生成暂存记录。"""
-        return self._post("outputs.stage", project_id=project_id, run_id=run_id, name=name, kind=kind)
+    def stage(
+        self,
+        project_id: str,
+        run_id: str,
+        name: str,
+        kind: str = "result",
+        request_id: str | None = None,
+    ) -> Result:
+        """为整个任务输出目录生成暂存记录，重试请复用请求号。"""
+        return self._post(
+            "outputs.stage",
+            project_id=project_id,
+            run_id=run_id,
+            name=name,
+            kind=kind,
+            request_id=request_id,
+        )
+
+    def pending(self, project_id: str, run_id: str) -> Result:
+        """查询未结算的暂存编号和摘要，支持重启后找回。"""
+        return self._post("outputs.pending", project_id=project_id, run_id=run_id)
 
     def commit(self, project_id: str, stage_id: str, request_id: str) -> Result:
         """提交暂存的输出，取得固定版本。"""
@@ -374,6 +392,12 @@ class Handoffs(_Namespace):
             handoff_id=handoff_id,
             status=status,
             receipt=receipt,
+        )
+
+    def preserve(self, project_id: str, handoff_id: str, reason: str) -> Result:
+        """管理员核实后封存无法继续的交接，保留回执。"""
+        return self._post(
+            "handoffs.preserve", project_id=project_id, handoff_id=handoff_id, reason=reason
         )
 
     def receive(

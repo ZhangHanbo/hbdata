@@ -15,6 +15,7 @@ from collections import defaultdict, deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from .scan_limits import Exhausted
 from .usage import open_dir
 
 # Tools write to these roots independently of the project invoking them.
@@ -168,16 +169,22 @@ def _directory(home: Path, path: Path) -> str:
 
 
 @contextmanager
-def _entries(folder: Path):
+def _entries(folder: Path, guard=None):
     fd = open_dir(folder)
     try:
         with os.scandir(fd) as entries:
-            yield fd, entries
+
+            def bounded():
+                for entry in entries:
+                    guard.step()
+                    yield entry
+
+            yield fd, entries if guard is None else bounded()
     finally:
         os.close(fd)
 
 
-def tool_roots(home: Path) -> dict[str, str]:
+def tool_roots(home: Path, *, guard=None) -> dict[str, str]:
     """Detect installed tools by layout, not by generic source names like 'go'."""
     roots = {}
     if _directory(home, home / "go/pkg/mod") == "dir":
@@ -188,7 +195,7 @@ def tool_roots(home: Path) -> dict[str, str]:
         for name in ("build", "devel"):
             if _directory(home, home / "catkin_ws" / name) == "dir":
                 roots[f"catkin_ws/{name}"] = "Catkin 工作区 · " + name
-    with _entries(home) as (_, entries):
+    with _entries(home, guard) as (_, entries):
         for entry in entries:
             if re.fullmatch(r"cap-providers-[A-Za-z0-9_-]+", entry.name) and all(
                 _directory(home, home / entry.name / name) == "dir"
@@ -198,7 +205,7 @@ def tool_roots(home: Path) -> dict[str, str]:
     return roots
 
 
-def _project_links(home: Path, path: Path, roots: set[Path]):
+def _project_links(home: Path, path: Path, roots: set[Path], guard=None):
     """Bound the association pass; the volume scanner handles full accounting."""
     if _directory(home, path) != "dir":
         return
@@ -208,10 +215,12 @@ def _project_links(home: Path, path: Path, roots: set[Path]):
         folder, depth = queue.popleft()
         visited += 1
         try:
-            with _entries(folder) as (fd, entries):
+            with _entries(folder, guard) as (fd, entries):
                 for entry in entries:
                     seen += 1
                     if seen > 8192:
+                        if guard:
+                            raise Exhausted("工程关联搜索条目超限")
                         return
                     if not _public(entry.name) and not (entry.name == ".cache" and entry.is_symlink()):
                         continue
@@ -227,14 +236,21 @@ def _project_links(home: Path, path: Path, roots: set[Path]):
                         child = folder / entry.name
                         if child not in roots and _directory(home, child) == "dir":
                             queue.append((child, depth + 1))
+        except InterruptedError:
+            raise
         except OSError:
+            if guard:
+                raise Exhausted("工程关联目录不可读") from None
             continue
+    if queue and guard:
+        raise Exhausted("工程关联搜索目录超限")
 
 
-def associate(home: Path, projects: list[dict]) -> dict:
+def associate(home: Path, projects: list[dict], *, guard=None) -> dict:
     """Return de-duplicated directory claims, unbilled references and coverage notices."""
     home = Path(os.path.abspath(home))
     warnings = []
+    incomplete = set()
     if home.is_symlink() or not home.is_dir():
         return {"roots": [], "warnings": ["本机主目录不可用，未识别外部数据。"]}
     paths = {Path(p["path"]): p["id"] for p in projects}
@@ -248,6 +264,8 @@ def associate(home: Path, projects: list[dict]) -> dict:
         owners = sorted(set(owners))
         if kind == "external" and len(owners) != 1:
             kind = "shared" if owners else "unassigned"
+        if guard and len(claims) >= guard.limits.roots:
+            raise Exhausted("关联目录数量超限")
         claims[path] = {
             "path": str(path),
             "project_id": owners[0]
@@ -275,12 +293,14 @@ def associate(home: Path, projects: list[dict]) -> dict:
         elif state in {"offline", "link"}:
             emit(path, owners, "offline", "路径不可核实或含链接，未扫描", label)
 
-    for relative, label in (_SHARED | tool_roots(home)).items():
+    for relative, label in (_SHARED | tool_roots(home, guard=guard)).items():
         if _directory(home, home / relative) == "missing":
             continue
         owners = set()
         for marker in _CONSUMERS.get(relative, ()):
             for path, key in paths.items():
+                if guard:
+                    guard.step()
                 if _directory(home, path / marker) == (
                     "file" if marker.endswith((".lock", ".json")) else "dir"
                 ):
@@ -295,7 +315,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
     backups = home / ".local/share/alpha-research-backups"
     if _directory(home, backups) == "dir":
         try:
-            with _entries(backups) as (_, entries):
+            with _entries(backups, guard) as (_, entries):
                 for entry in entries:
                     if re.fullmatch(r"upgrade-[A-Za-z0-9._-]+", entry.name):
                         folder = backups / entry.name
@@ -310,6 +330,8 @@ def associate(home: Path, projects: list[dict]) -> dict:
                         consider(
                             backups / entry.name, match("alpha_ft"), "external", "Alpha FT 升级前检查"
                         )
+        except InterruptedError:
+            raise
         except OSError:
             warnings.append("控制器升级包的项目归属未核实。")
 
@@ -322,7 +344,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
             warnings.append(f"~/{relative} 不可直接访问，未跟随外部链接。")
             continue
         try:
-            with _entries(base) as (_, entries):
+            with _entries(base, guard) as (_, entries):
                 for entry in entries:
                     value = entry.name
                     path = base / entry.name
@@ -342,6 +364,8 @@ def associate(home: Path, projects: list[dict]) -> dict:
                         consider(path, candidates, "shared", "存在同名项目，单列计量")
                     elif relative in DATA_CONTAINERS:
                         consider(path, [], "unassigned", "数据目录归属待核实")
+        except InterruptedError:
+            raise
         except OSError:
             warnings.append(f"~/{relative} 未完成目录匹配。")
 
@@ -351,7 +375,20 @@ def associate(home: Path, projects: list[dict]) -> dict:
 
     roots = set(paths)
     for source, key in paths.items():
-        for alias, target in _project_links(home, source, roots):
+        if guard:
+            guard.check()
+        try:
+            aliases = list(_project_links(home, source, roots, guard))
+        except Exhausted as exc:
+            # Local association limits only affect this project's eligibility.
+            if guard and guard.account.entries > guard.max_entries:
+                raise
+            incomplete.add(key)
+            warnings.append(f"{source.name} · {exc}")
+            continue
+        for alias, target in aliases:
+            if guard and len(links) >= guard.limits.roots:
+                raise Exhausted("关联目标数量超限")
             if target.is_relative_to(source):
                 continue
             if target.is_relative_to("/Volumes"):
@@ -426,4 +463,7 @@ def associate(home: Path, projects: list[dict]) -> dict:
                 emit(target, uses, "reference", basis + "，已计入 " + match_root.name)
         else:
             emit(target, uses, "external", basis)
-    return {"roots": [claims[k] for k in sorted(claims)], "warnings": warnings}
+    result = {"roots": [claims[k] for k in sorted(claims)], "warnings": warnings}
+    if incomplete:
+        result["incomplete"] = incomplete
+    return result

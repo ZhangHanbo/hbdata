@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from .catalog import Problem
+from .scan_limits import Budget, Counter, Exhausted, ScanLimits
+from .scan_work import meter_roots
 from .usage import Reading, allocation, measure, normalize, partitions
 
 
@@ -51,7 +53,8 @@ def aggregate(projects, rows, references, hardlinks):
     for item in index.values():
         item["used_bytes"] = (
             item["code_bytes"] + item["external_bytes"]
-            if any(
+            if item["complete"]
+            and any(
                 r["kind"] in ("project", "external") and r["bytes"] is not None for r in item["roots"]
             )
             else None
@@ -71,7 +74,9 @@ def overlapping(path, roots):
 
 
 class Survey:
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, limits=None):
+        self.limits = limits or ScanLimits.configured()
+        self.cancel_event = threading.Event()
         self.home = home
         self.cache: dict[str, Reading] = {}
         self.boundaries = {}
@@ -82,14 +87,29 @@ class Survey:
         from .discovery import discover
 
         started = time.monotonic()
-        cancel = cancel or threading.Event()
+        cancel = cancel or self.cancel_event
+        budget = Budget(self.limits, cancel)
+        discovery = Counter(budget)
+        discovery.max_entries = self.limits.discovery_entries
+        discovery.check()
         if progress:
             progress(0, 0, "识别本地工程与数据目录")
-        inventory = discover(self.home)
-        projects = inventory["projects"]
-        associations = associate(self.home, projects)
-        rows, refs = normalize(projects, associations["roots"], self.home)
-        cuts = partitions(rows)
+        try:
+            inventory = discover(self.home, guard=discovery)
+            discovery.finish()
+            projects = inventory["projects"]
+            links = Counter(budget)
+            links.max_entries = self.limits.association_entries
+            associations = associate(self.home, projects, guard=links)
+            if sum(len(row["owners"]) for row in associations["roots"]) > self.limits.claims:
+                raise Exhausted("归属关联数量超限")
+            aliases = set()
+            rows, refs = normalize(projects, associations["roots"], self.home, links, aliases)
+            cuts = partitions(rows)
+            links.finish()
+        except Exhausted as exc:
+            # Without ownership boundaries no project total can be verified.
+            raise Problem("unavailable", str(exc), 409) from None
         warnings = list(inventory["warnings"]) + list(associations["warnings"])
         full = dirty is None or not self.cache
         changed = set(rows) if full else set()
@@ -101,6 +121,7 @@ class Survey:
                     path not in self.cache
                     or cuts[path] != self.boundaries.get(path)
                     or self.cache[path].problems
+                    or self.cache[path].links
                 ):
                     changed.add(path)
         for row in rows.values():
@@ -109,25 +130,20 @@ class Survey:
             path = Path(row["path"])
             if not path.is_relative_to(self.home) or ".." in path.parts or path == self.home:
                 raise ValueError("无效的项目边界")
-        readings = {p: self.cache[p] for p in rows if p not in changed}
 
         def tick(count, label):
             if progress:
                 progress(count, len(changed), label)
 
         tick(0, "读取目录元数据")
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hbdata-usage") as pool:
-            tasks = {
-                pool.submit(measure, Path(path), cuts[path], cancel): path for path in sorted(changed)
-            }
-            for i, task in enumerate(as_completed(tasks), start=1):
-                if cancel.is_set():
-                    raise InterruptedError
-                path = tasks[task]
-                readings[path] = task.result()
-                tick(i, rows[path]["label"])
+        reader = measure
+        readings, _ = meter_roots(rows, changed, cuts, reader, budget, self.cache, tick)
         if cancel.is_set():
             raise InterruptedError
+        incomplete = associations.get("incomplete", ())
+        for path, row in rows.items():
+            if row["project_id"] in incomplete:
+                readings[path].problems.add("项目关联目录待核实")
         hardlinks = allocation(rows, readings)
         summaries, other = aggregate(projects, rows, refs, hardlinks)
         self.cache = readings
@@ -135,6 +151,7 @@ class Survey:
         self.active = set(rows)
         return {
             "projects": summaries,
+            "aliases": sorted(aliases),
             "other": other,
             "warnings": list(dict.fromkeys(warnings)),
             "scopes": inventory["scopes"],
